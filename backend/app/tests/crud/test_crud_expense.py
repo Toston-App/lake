@@ -184,6 +184,23 @@ class TestCRUDExpenseCreate:
         )
         assert expense.date is None
 
+    async def test_create_nullifies_place_from_other_owner(
+        self, db_session: AsyncSession
+    ):
+        user1 = await create_test_user(db_session, email="exp_place_owner1@example.com")
+        user2 = await create_test_user(db_session, email="exp_place_owner2@example.com")
+        place = await create_test_place(db_session, owner_id=user2.id, name="Cafe")
+
+        expense_in = ExpenseCreate(
+            amount=25.0,
+            date="2025-01-15",
+            place_id=place.id,
+        )
+        expense = await crud.expense.create_with_owner(
+            db_session, obj_in=expense_in, owner_id=user1.id
+        )
+        assert expense.place_id is None
+
     async def test_create_with_place(self, db_session: AsyncSession):
         user = await create_test_user(db_session, email="exp_place@example.com")
         place = await create_test_place(db_session, owner_id=user.id, name="Cafe")
