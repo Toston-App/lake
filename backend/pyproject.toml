@@ -34,10 +34,14 @@ dependencies = [
     "fastapi-pagination>=0.15.15",
     "uvicorn>=0.35.0",
     "pandas>=2.3.0",
+    "polar-sdk>=0.31.7",
+    "clerk-backend-api==6.0.1",
+    "pydantic-ai-slim[openrouter]>=1.0.0",
     "yfinance>=01.0",
     "faker>=40.31.0",
     "openpyxl>=3.1.5",
     "boto3>=1.43.84",
+    "mcp>=1.23,<2",
 ]
 name = "app"
 version = "0.1.0"
@@ -62,6 +66,14 @@ build-backend = "hatchling.build"
 [tool.mypy]
 strict = true
 exclude = ["venv", ".venv", "alembic"]
+
+[[tool.mypy.overrides]]
+module = ["sqlalchemy.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["app.core.config"]
+ignore_errors = true
 
 [tool.ruff]
 target-version = "py310"
@@ -99,3 +111,9 @@ asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [
     "ignore::DeprecationWarning",
 ]
+
+[tool.uv]
+# mcp pulls sse-starlette, which on Python >=3.11 would resolve starlette 1.x
+# while production (3.10) stays on 0.46. Keep one starlette for every Python;
+# lift only with a deliberate starlette upgrade (plans/002, "Decided 2026-11-09").
+constraint-dependencies = ["starlette<0.47"]

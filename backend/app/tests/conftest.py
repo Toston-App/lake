@@ -18,6 +18,7 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -58,6 +59,8 @@ os.environ.setdefault("LOCAL_JWT_SECRET", "foo")
 os.environ.setdefault("CLERK_JWT_PUBLIC_KEY", "dGVzdC1jbGVyay1wdWJsaWMta2V5")
 os.environ.setdefault("CLERK_ISSUER", "https://test.clerk.accounts.dev")
 os.environ.setdefault("PROFILE_QUERY_MODE", "False")
+# Settings default to production (fail closed); tests are not production.
+os.environ.setdefault("ENVIRONMENT", "test")
 
 from app.api.deps import (  # noqa: E402
     async_get_db,
@@ -93,9 +96,17 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Test database engine
 # ---------------------------------------------------------------------------
-TEST_DATABASE_URL = (
-    "postgresql+asyncpg://test_user:test_password@localhost:5433/test_toston"
+TEST_DATABASE_URL = os.environ.get(
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://test_user:test_password@localhost:5433/test_toston",
 )
+
+# The session teardown drops the public schema of this database.
+if "test" not in (make_url(TEST_DATABASE_URL).database or ""):
+    raise RuntimeError(
+        "TEST_DATABASE_URL must name a test database (with 'test' in its name): "
+        "the test run drops everything in it"
+    )
 
 test_engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
 TestSessionLocal = sessionmaker(
@@ -257,11 +268,12 @@ async def client(
 
 
 @pytest.fixture
-def enable_investments(monkeypatch: pytest.MonkeyPatch, test_user: User) -> None:
+def enable_investments(monkeypatch: pytest.MonkeyPatch) -> None:
     """Enable investment endpoints and isolate all common external dependencies."""
     monkeypatch.setattr(settings, "INVESTMENTS_ENABLED", True)
-    monkeypatch.setattr(settings, "INVESTMENTS_ALLOWED_USER_IDS", str(test_user.id))
-    monkeypatch.setattr(settings, "INVESTMENTS_ALLOWED_USER_UUIDS", "")
+    # Investments are paid-only; with billing off every user gets this tier.
+    monkeypatch.setattr(settings, "SUBSCRIPTIONS_ENABLED", False)
+    monkeypatch.setattr(settings, "SUBSCRIPTIONS_DEV_DEFAULT_TIER", "tier1")
     monkeypatch.setattr(
         CurrencyConverter,
         "get_usd_to_mxn_rate",
@@ -270,14 +282,14 @@ def enable_investments(monkeypatch: pytest.MonkeyPatch, test_user: User) -> None
     for module in (
         "app.api.api_v1.endpoints.assets",
         "app.api.api_v1.endpoints.holdings",
-        "app.api.api_v1.endpoints.investment_transactions",
+        "app.services.investment_ledger",
     ):
         monkeypatch.setattr(
             f"{module}.enforce_investment_rate_limit",
             AsyncMock(return_value=None),
         )
     monkeypatch.setattr(
-        "app.api.api_v1.endpoints.investment_transactions.invalidate_user_cache",
+        "app.services.investment_ledger.invalidate_user_cache",
         AsyncMock(return_value=True),
     )
 

@@ -1,6 +1,5 @@
 import logging
 from collections.abc import AsyncGenerator, Generator
-from enum import Enum
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyCookie, OAuth2PasswordBearer
@@ -12,6 +11,13 @@ from app import crud, models, schemas
 from app.core import security
 from app.core.config import settings
 from app.db.session import SessionLocal, async_session
+from app.services.errors import ServiceError
+from app.services.investments import InvestmentsReadOnly, investment_access
+from app.utilities.investment_telemetry import (
+    complete_investment_stage,
+    fail_investment_event,
+    start_investment_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,13 +38,6 @@ cookie_scheme = APIKeyCookie(
 )
 
 
-class DateFilterType(str, Enum):
-    date = "date"
-    week = "week"
-    month = "month"
-    quarter = "quarter"
-    year = "year"
-    range = "range"
 
 
 def get_db() -> Generator:
@@ -88,7 +87,15 @@ def verify_clerk_token(token: str) -> schemas.ClerkTokenPayload:
     azp = payload.get("azp")
     if not azp or azp not in settings.CLERK_AUTHORIZED_PARTIES:
         raise jwt.JWTError("Unauthorized party (azp)")
+    # An OAuth access token (RFC 9068) is for /mcp only: an AI app holding
+    # one must not reach the REST API, e.g. to turn off its read-only setting.
+    # The header is covered by the signature verified above.
+    if str(jwt.get_unverified_header(token).get("typ", "")).lower() in _OAUTH_JWT_TYPES:
+        raise jwt.JWTError("OAuth access tokens are only accepted on /mcp")
     return schemas.ClerkTokenPayload(**payload)
+
+
+_OAUTH_JWT_TYPES = frozenset({"at+jwt", "application/at+jwt"})
 
 
 async def get_current_user(
@@ -165,39 +172,54 @@ def get_current_active_user(
     return current_user
 
 
-def require_investments_access(
+def require_chat_access(
     current_user: models.User = Depends(get_current_active_user),
-    request: Request = None,
 ) -> models.User:
-    if request is not None:
-        from app.utilities.investment_telemetry import (
-            complete_investment_stage,
-            fail_investment_event,
-            start_investment_event,
-        )
-
-        start_investment_event(request, user_id=current_user.id)
-
-    allowed_by_id = current_user.id in settings.investments_allowed_user_ids
-    allowed_by_uuid = (
-        current_user.uuid is not None
-        and current_user.uuid in settings.investments_allowed_user_uuids
-    )
-    if not settings.INVESTMENTS_ENABLED or not (
-        crud.user.is_superuser(current_user) or allowed_by_id or allowed_by_uuid
-    ):
-        if request is not None:
-            fail_investment_event(
-                request,
-                reason="feature_access_denied",
-                stage="access",
-            )
+    """Require global chat enablement; every active user can use chat."""
+    if not settings.CHAT_ENABLED:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Investments feature access is not enabled for this user",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Chat is disabled",
         )
-    if request is not None:
-        complete_investment_stage(request, "access")
+    return current_user
+
+
+# Methods that only read investment data; everything else creates, edits or
+# deletes it.
+_INVESTMENT_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Writes a lapsed subscriber may still make; the endpoint throttles them via
+# request.state.investments_read_only.
+_INVESTMENT_LAPSED_WRITES = frozenset(
+    {("POST", f"{settings.API_V1_STR}/investments/assets/refresh-prices")}
+)
+
+
+async def require_investments_access(
+    request: Request,
+    current_user: models.User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(async_get_db),
+) -> models.User:
+    """Investments are a paid feature: any paid tier, or a superuser.
+
+    A user whose subscription lapsed (canceled, revoked, payment failure) keeps
+    read-only access so they can still see their portfolio, but can't add,
+    edit or delete anything until they renew. They may still refresh prices,
+    which the endpoint limits to once a day.
+    """
+    start_investment_event(request, user_id=current_user.id)
+
+    try:
+        read_only = await investment_access(db, current_user)
+        if read_only:
+            request.state.investments_read_only = True
+            if request.method not in _INVESTMENT_READ_METHODS and (
+                (request.method, request.url.path) not in _INVESTMENT_LAPSED_WRITES
+            ):
+                raise InvestmentsReadOnly()
+    except ServiceError as exc:
+        fail_investment_event(request, reason=exc.reason, stage="access")
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+    complete_investment_stage(request, "access")
     return current_user
 
 

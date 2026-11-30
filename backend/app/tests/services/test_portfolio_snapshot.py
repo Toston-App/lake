@@ -22,14 +22,14 @@ from app.worker import portfolio_snapshot_worker
 from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app import crud
 from tests.utils import (
     create_test_account,
     create_test_asset,
     create_test_holding,
     create_test_user,
 )
-
-from app import crud
 
 RATE = Decimal("18")
 DAY = date(2026, 1, 15)

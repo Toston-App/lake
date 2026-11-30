@@ -1,7 +1,7 @@
 """Add portfolio_snapshot and portfolio_snapshot_holding tables.
 
 Revision ID: a7d41f0c9e52
-Revises: c3e8a91b4d20
+Revises: f3a9d2b7c5e1
 """
 
 import sqlalchemy as sa
@@ -9,7 +9,7 @@ from alembic import op
 from sqlalchemy import inspect
 
 revision = "a7d41f0c9e52"
-down_revision = "c3e8a91b4d20"
+down_revision = "f3a9d2b7c5e1"
 branch_labels = None
 depends_on = None
 

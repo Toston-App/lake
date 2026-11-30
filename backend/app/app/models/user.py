@@ -8,6 +8,7 @@ from app.db.base_class import Base
 
 if TYPE_CHECKING:
     from .account import Account  # noqa: F401
+    from .api_token import ApiToken  # noqa: F401
     from .balance_adjustment import BalanceAdjustment  # noqa: F401
     from .category import Category  # noqa: F401
     from .data_export import DataExport  # noqa: F401
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from .place import Place  # noqa: F401
     from .subcategory import Subcategory  # noqa: F401
     from .transfer import Transfer  # noqa: F401
+    from .subscription import UserSubscription  # noqa: F401
 
 
 class User(Base):
@@ -34,11 +36,18 @@ class User(Base):
     hashed_password: str = Column(String, nullable=True)
     is_active: bool = Column(Boolean(), default=True)
     is_superuser: bool = Column(Boolean(), default=False)
+    # Polar customer id, populated on first checkout. Used to create
+    # subsequent checkout/portal sessions without re-looking-up the customer.
+    polar_customer_id: str | None = Column(String, index=True, nullable=True)
     balance_total: float = Column(Float, default=0.0)
     balance_income: float = Column(Float, default=0.0)
     balance_outcome: float = Column(Float, default=0.0)
     # Default account for WhatsApp transactions
     default_account_id: int = Column(Integer, ForeignKey("account.id"), nullable=True)
+    # When true, MCP clients (AI apps) may only call read-only tools.
+    mcp_read_only: bool = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     items: list["Item"] = relationship(
@@ -77,7 +86,9 @@ class User(Base):
     balance_adjustments: list["BalanceAdjustment"] = relationship(
         "BalanceAdjustment", back_populates="owner", cascade="all, delete-orphan"
     )
-    # Investment tracking
+    subscription: "UserSubscription" = relationship(
+        "UserSubscription", back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )
     holdings: list["Holding"] = relationship(
         "Holding", back_populates="owner", cascade="all, delete-orphan"
     )
@@ -86,4 +97,10 @@ class User(Base):
     )
     data_exports: list["DataExport"] = relationship(
         "DataExport", back_populates="owner", cascade="all, delete-orphan"
+    )
+    recurring_transactions: list["RecurringTransaction"] = relationship(
+        "RecurringTransaction", back_populates="owner", cascade="all, delete-orphan"
+    )
+    api_tokens: list["ApiToken"] = relationship(
+        "ApiToken", back_populates="owner", cascade="all, delete-orphan"
     )

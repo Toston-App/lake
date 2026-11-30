@@ -3,6 +3,8 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator, validator
 
+from app.schemas.made_from import validate_made_from
+
 
 # Shared properties
 class ExpenseBase(BaseModel):
@@ -33,9 +35,7 @@ class ExpenseBase(BaseModel):
 
     @validator("made_from")
     def validate_made_from(cls, v):
-        if v not in ["Web", "WhatsApp", "OCR"]:
-            raise ValueError("made_from must be one of: Web, WhatsApp, OCR")
-        return v
+        return validate_made_from(v)
 
 # Properties to receive on Expense creation
 class ExpenseCreate(ExpenseBase):
@@ -55,6 +55,7 @@ class ExpenseInDBBase(ExpenseBase):
     id: int
     owner_id: int
     import_id: Optional[int] = None
+    recurring_id: Optional[int] = None
 
     class Config:
         from_attributes = True

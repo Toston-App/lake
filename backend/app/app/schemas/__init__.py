@@ -61,6 +61,28 @@ from .expense import (
     ExpenseUpdate,
 )
 from .feedback import Feedback, FeedbackCreate
+from .recurring_transaction import (
+    RecurringDetectionAccess,
+    RecurringDetectionResult,
+    RecurringDetectionStatus,
+    RecurringDetectRequest,
+    RecurringFromTransaction,
+    RecurringPreview,
+    RecurringPreviewRequest,
+    RecurringSuggestion,
+    RecurringSuggestionAccept,
+    RecurringSuggestionAcceptRequest,
+    RecurringSuggestionAcceptResult,
+    RecurringSuggestionDismissItem,
+    RecurringSuggestionDismissRequest,
+    RecurringSuggestionDismissResult,
+    RecurringTransaction,
+    RecurringTransactionCreate,
+    RecurringTransactionDetail,
+    RecurringTransactionUpdate,
+    TemplateFields,
+    UpcomingOccurrence,
+)
 from .holding import (
     Holding,
     HoldingCreate,
@@ -120,6 +142,17 @@ from .transaction import (
     Transaction,
     TransferTransaction,
 )
+from .observability import (
+    LLMCallDetail,
+    ModelStat,
+    ObservabilitySummary,
+    TimeseriesPoint,
+    ToolCallDetail,
+    ToolStat,
+    TurnDetail,
+    TurnRow,
+    TurnsListResponse,
+)
 from .transfer import (
     DeletionResponse,
     Transfer,
@@ -128,3 +161,11 @@ from .transfer import (
     TransferUpdate,
 )
 from .user import User, UserCreate, UserCreateUuid, UserGetMe, UserInDB, UserUpdate
+from .api_token import (
+    AiConnection,
+    AiConnections,
+    AiConnectionSettings,
+    ApiToken,
+    ApiTokenCreate,
+    ApiTokenCreated,
+)

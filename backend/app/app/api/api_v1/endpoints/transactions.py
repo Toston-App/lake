@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import models, schemas
 from app.api import deps
-from app.crud import crud_transaction
+from app.services import transactions as transaction_service
 from app.schemas.transaction import AmountOperator, OrderDirection, TransactionType
 from app.utilities.wide_events import enrich_event, timed
 from fastapi_pagination import Page
@@ -28,6 +28,7 @@ async def read_transactions(
     categories: Optional[list[int]] = Query(None),
     places: Optional[list[int]] = Query(None),
     transaction_type: Optional[list[TransactionType]] = Query(None),
+    recurring: Optional[bool] = None,
 ) -> Any:
     """
     Retrieve transactions (Expenses, Incomes, Transfers).
@@ -38,6 +39,7 @@ async def read_transactions(
             "start_date": str(start_date) if start_date else None, "end_date": str(end_date) if end_date else None,
             "accounts": accounts, "categories": categories, "places": places,
             "transaction_type": [t.value for t in transaction_type] if transaction_type else None,
+            "recurring": recurring,
         }.items() if v is not None
     }
 
@@ -53,9 +55,9 @@ async def read_transactions(
     )
 
     with timed() as t:
-        transactions = await crud_transaction.get_multi_by_owner_with_filters(
-            db=db,
-            owner_id=current_user.id,
+        transactions = await transaction_service.search_transactions(
+            db,
+            current_user,
             order=order,
             search=search,
             amount=amount,
@@ -66,6 +68,7 @@ async def read_transactions(
             categories=categories,
             places=places,
             transaction_type=transaction_type,
+            recurring=recurring,
         )
 
     enrich_event(

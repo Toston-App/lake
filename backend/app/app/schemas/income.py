@@ -3,6 +3,8 @@ from typing import Optional
 
 from pydantic import BaseModel, validator, field_validator
 
+from app.schemas.made_from import validate_made_from
+
 
 # Shared properties
 class IncomeBase(BaseModel):
@@ -32,9 +34,7 @@ class IncomeBase(BaseModel):
 
     @validator("made_from")
     def validate_made_from(cls, v):
-        if v not in ["Web", "WhatsApp", "OCR"]:
-            raise ValueError("made_from must be one of: Web, WhatsApp, OCR")
-        return v
+        return validate_made_from(v)
 
 # Properties to receive on Income creation
 class IncomeCreate(IncomeBase):
@@ -54,6 +54,7 @@ class IncomeInDBBase(IncomeBase):
     id: int
     owner_id: int
     import_id: Optional[int] = None
+    recurring_id: Optional[int] = None
 
     class Config:
         from_attributes = True
