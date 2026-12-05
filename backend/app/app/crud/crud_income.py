@@ -79,7 +79,7 @@ class CRUDIncome(CRUDBase[Income, IncomeCreate, IncomeUpdate]):
         if obj_in_data["place_id"]:
             place = await crud.place.get(db=db, id=obj_in_data["place_id"])
 
-            if not place:
+            if not place or place.owner_id != owner_id:
                 obj_in_data["place_id"] = None
 
         # Update User balance and total incomes
