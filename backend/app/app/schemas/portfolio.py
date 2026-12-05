@@ -147,7 +147,10 @@ class PortfolioPerformance(BaseModel):
     end_value: float
     net_contributions: float
     absolute_return: float
+    # Time-weighted: how the holdings performed, ignoring when money was added.
     percentage_return: float
+    # Modified Dietz: absolute_return over the capital at work; same sign as it.
+    money_weighted_return: float
     data_points: list[PerformanceDataPoint]
 
 

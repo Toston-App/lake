@@ -137,8 +137,17 @@ superusers keep access there.
   atomically with the resulting holding and transaction.
 - Forced price refresh requires an existing holding in the asset or superuser privileges;
   cached global prices remain readable by authenticated users.
-- Investment transactions are immutable. Record a correcting transaction instead of
-  deleting historical activity.
+- A holding's quantity and cost come only from its transactions. Creating, editing or
+  deleting a transaction rebuilds the holding by replaying all of its transactions in
+  `executed_at` order; a change that would sell more units than were held at a date is
+  refused with `400`.
+- Stored portfolio history follows the same ledger. A transaction recorded with a past
+  date, edited or deleted rewrites the holding's position in every daily snapshot from
+  the earliest affected date on, in the same database transaction. Each rewritten day
+  keeps that day's price (the stored value per unit, else the last recorded asset price
+  at most 7 days older); a day with no price leaves the holding out. Deleting a holding
+  removes it from every snapshot. History written before this behaviour is rebuilt once
+  with `python -m app.rebuild_portfolio_history --apply` (dry run without `--apply`).
 - Collection limits are capped at 100, external search terms at 100 characters, and
   external search/refresh operations are throttled.
 
@@ -861,7 +870,9 @@ const usdHoldings = await apiCall('/holdings?currency=USD');
 
 #### 2. Create Holding
 
-Create a new holding position.
+Create a new holding position. The starting quantity and cost are recorded as an
+"Opening position" `transfer_in` transaction, so the holding follows its transactions
+from the start.
 
 **Endpoint:** `POST /holdings`
 
@@ -923,7 +934,9 @@ const holding = await apiCall('/holdings/1');
 
 #### 4. Update Holding
 
-Update a holding's quantity or cost basis.
+Quantity and cost basis can't be edited here: they come from the holding's transactions,
+and a direct edit would make the two disagree. Sending `quantity` or `avg_cost_basis`
+returns `409 Conflict`; record, edit or delete a transaction instead.
 
 Valuation, gain/loss, total-invested, ownership, account, and asset fields are server-owned
 and are rejected if supplied.
@@ -934,29 +947,18 @@ and are rejected if supplied.
 
 ```typescript
 interface HoldingUpdate {
-  quantity?: number;
-  avg_cost_basis?: number;
   cost_currency?: Currency;
 }
-```
-
-**Example:**
-
-```javascript
-const updatedHolding = await apiCall('/holdings/1', {
-  method: 'PUT',
-  body: JSON.stringify({
-    quantity: 75,
-    avg_cost_basis: 155.00,
-  }),
-});
 ```
 
 ---
 
 #### 5. Delete Holding
 
-Delete a holding and all its associated transactions.
+Delete a holding and all its transactions. Cash moved by transactions with
+`affects_cash_balance` goes back to the account and the user's balance, and the
+holding is removed from the stored portfolio history, so performance does not read
+the deletion as a withdrawal.
 
 **Endpoint:** `DELETE /holdings/{holding_id}`
 
@@ -1272,11 +1274,53 @@ const transaction = await apiCall('/transactions/1');
 
 ---
 
-#### 5. Delete Transaction
+#### 5. Update Transaction
 
-Investment transactions cannot be deleted because doing so would silently corrupt the
-holding's quantity and cost basis. This endpoint returns `409 Conflict`; record a correcting
-transaction instead.
+Correct a recorded transaction. Omitted fields stay as they are. The type, holding,
+account, currency and exchange rates can't change: delete the transaction and record a new
+one instead.
+
+The holding is rebuilt from all its transactions. If the transaction moved cash, the old
+amount goes back and the new one is applied, at the exchange rate stored on the transaction.
+
+**Endpoint:** `PUT /transactions/{transaction_id}`
+
+**Request Schema:**
+
+```typescript
+interface InvestmentTransactionEdit {
+  quantity?: number;          // > 0; the ratio for a split
+  price_per_unit?: number;
+  fees?: number;
+  executed_at?: string;       // ISO 8601 with a timezone
+  notes?: string | null;
+  affects_cash_balance?: boolean; // buys and sells only
+}
+```
+
+**Errors:** `400` when a sale would then exceed the units held at its date, `404` when the
+transaction isn't yours, `409` when the holding's stored position doesn't match any
+history of its transactions, `422` for invalid values.
+
+**Example:**
+
+```javascript
+await apiCall('/transactions/1', {
+  method: 'PUT',
+  body: JSON.stringify({ quantity: 5, fees: 0 }),
+});
+```
+
+---
+
+#### 6. Delete Transaction
+
+Delete a transaction and rebuild its holding from the remaining ones. Cash it moved goes
+back. Refused with `400` when a later sale depends on the deleted units.
+
+Holdings created before positions were ledger-backed (or edited directly) may hold units no
+transaction explains. Before such a holding changes, those units are recorded as an
+"Opening position" `transfer_in` dated before its first transaction, so nothing is lost.
 
 **Endpoint:** `DELETE /transactions/{transaction_id}`
 
@@ -1667,7 +1711,8 @@ const top10 = await apiCall('/portfolio/top-holdings');
 
 Get the portfolio's value over time and its return for a period. Each data point is one
 day; the last point is computed live, so it matches `/portfolio/summary`. History starts
-on the day the snapshot worker was deployed.
+on the day the snapshot worker was deployed. Past days are rewritten when the ledger
+changes (see the security rules above), and splits take effect at their `executed_at`.
 
 **Endpoint:** `GET /portfolio/performance`
 
@@ -1699,6 +1744,7 @@ interface PortfolioPerformance {
   net_contributions: number;
   absolute_return: number;
   percentage_return: number;
+  money_weighted_return: number;
   data_points: PerformanceDataPoint[];
 }
 ```
@@ -1707,6 +1753,13 @@ interface PortfolioPerformance {
 performed, so deposits and withdrawals do not move it. `net_contributions` is money added
 minus money withdrawn during the period, at market value, so
 `end_value - start_value = absolute_return + net_contributions`.
+
+`money_weighted_return` (Modified Dietz) is `absolute_return` as a percentage of the
+capital at work: `start_value` plus each net contribution weighted by the share of the
+period it was invested. It always has the sign of `absolute_return`, so pair it with the
+amount ("what my money earned"). The time-weighted `percentage_return` can have the
+opposite sign when money is added before a good stretch or after a bad one; use it to
+compare against a benchmark.
 
 **Example:**
 
@@ -1727,6 +1780,7 @@ const performance = await apiCall('/portfolio/performance?period=3M&currency=MXN
   "net_contributions": 1100.00,
   "absolute_return": 100.00,
   "percentage_return": 10.00,
+  "money_weighted_return": 7.84,
   "data_points": [
     { "date": "2024-01-01", "value": 1000.00, "invested": 1000.00, "gain_loss": 0.00, "gain_loss_pct": 0.00 },
     { "date": "2024-01-02", "value": 1100.00, "invested": 1000.00, "gain_loss": 100.00, "gain_loss_pct": 10.00 },
@@ -2224,13 +2278,14 @@ async function apiCall(endpoint, options = {}) {
 | GET | `/holdings` | List user holdings |
 | POST | `/holdings` | Create holding |
 | GET | `/holdings/{id}` | Get holding by ID |
-| PUT | `/holdings/{id}` | Update holding |
+| PUT | `/holdings/{id}` | Update holding cost currency |
 | DELETE | `/holdings/{id}` | Delete holding |
 | **Transactions** | | |
 | GET | `/transactions` | List transactions |
 | POST | `/transactions` | Create transaction |
 | POST | `/transactions/with-asset` | Create transaction + asset + holding |
 | GET | `/transactions/{id}` | Get transaction by ID |
+| PUT | `/transactions/{id}` | Correct a transaction |
 | DELETE | `/transactions/{id}` | Delete transaction |
 | **Portfolio** | | |
 | GET | `/portfolio/summary` | Portfolio summary |

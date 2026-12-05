@@ -121,6 +121,7 @@ async def test_empty_portfolio(
     assert data["start_value"] == data["end_value"] == 0
     assert data["absolute_return"] == 0
     assert data["percentage_return"] == 0
+    assert data["money_weighted_return"] == 0
     assert data["net_contributions"] == 0
 
 

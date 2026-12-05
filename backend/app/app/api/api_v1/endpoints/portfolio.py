@@ -655,13 +655,14 @@ async def get_portfolio_performance(
             InvestmentTransaction.owner_id == current_user.id,
             InvestmentTransaction.transaction_type == TransactionType.SPLIT,
         )
+        # Stored history follows execution dates (see snapshot_history).
         if snapshots:
             split_query = split_query.where(
-                InvestmentTransaction.created_at > snapshots[0].captured_at
+                InvestmentTransaction.executed_at > snapshots[0].captured_at
             )
         splits = [
             SplitEvent(
-                holding_id=tx.holding_id, recorded_at=tx.created_at, ratio=tx.quantity
+                holding_id=tx.holding_id, recorded_at=tx.executed_at, ratio=tx.quantity
             )
             for tx in (await db.execute(split_query)).scalars().all()
         ]
@@ -708,5 +709,6 @@ async def get_portfolio_performance(
         net_contributions=round(result.net_contributions, 2),
         absolute_return=round(result.absolute_return, 2),
         percentage_return=round(result.percentage_return, 2),
+        money_weighted_return=round(result.money_weighted_return, 2),
         data_points=data_points,
     )

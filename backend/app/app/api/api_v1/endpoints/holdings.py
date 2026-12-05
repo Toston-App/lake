@@ -21,6 +21,7 @@ from app.schemas.holding import (
     HoldingUpdate,
     HoldingWithAsset,
 )
+from app.services import investment_ledger as ledger
 from app.services import investments as investment_service
 from app.services.asset_resolver import AssetResolverService
 from app.services.currency_converter import CurrencyConverter, CurrencyRateUnavailable
@@ -254,6 +255,9 @@ async def create_holding(
             status_code=409,
             detail="A holding for this asset already exists in the account",
         )
+    # The position is ledger-backed from the start: an opening transfer in.
+    with investment_stage(request, "ledger_write"):
+        await ledger.ensure_ledger_backed(db, holding, [], rate=usd_mxn_rate)
     with investment_stage(request, "commit"):
         await db.commit()
         await db.refresh(holding)
@@ -362,29 +366,18 @@ async def update_holding(
         asset_id=holding.asset_id,
     )
 
-    quantity = (
-        holding_in.quantity if holding_in.quantity is not None else holding.quantity
-    )
-    avg_cost_basis = (
-        holding_in.avg_cost_basis
-        if holding_in.avg_cost_basis is not None
-        else holding.avg_cost_basis
-    )
     if holding_in.quantity is not None or holding_in.avg_cost_basis is not None:
-        usd_mxn_rate = await _trusted_usd_mxn_rate()
-        total_invested = quantity * avg_cost_basis
-        if not total_invested.is_finite() or total_invested > Decimal("1e30"):
-            fail_investment_event(
-                request, reason="unsafe_holding_value", stage="validation"
-            )
-            raise HTTPException(status_code=422, detail="Invested total is too large")
-        holding = await crud.holding.recalculate_cost_basis(
-            db,
-            holding=holding,
-            new_quantity=quantity,
-            new_total_invested=total_invested,
-            usd_mxn_rate=usd_mxn_rate,
-            commit=False,
+        # The position follows its transactions; editing it directly would make
+        # them disagree (and a split entered here would read as a loss).
+        fail_investment_event(
+            request, reason="holding_ledger_backed", stage="validation"
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A holding's quantity and cost come from its transactions. "
+                "Record, edit or delete a transaction instead."
+            ),
         )
 
     if holding_in.cost_currency is not None:
@@ -408,9 +401,14 @@ async def delete_holding(
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
-    Delete a holding and all associated transactions.
+    Delete a holding and all its transactions.
+
+    Cash moved by those transactions is given back, and the holding is
+    removed from the stored portfolio history.
     """
     add_investment_context(request, holding_id=holding_id)
+    with investment_stage(request, "fx_lookup"):
+        usd_mxn_rate = await _trusted_usd_mxn_rate()
     owner_id = None if crud.user.is_superuser(current_user) else current_user.id
     if owner_id is None:
         existing_holding = await crud.holding.get(db, id=holding_id)
@@ -429,22 +427,6 @@ async def delete_holding(
     asset = await crud.asset.get(db, id=holding.asset_id)
     account_id = holding.account_id
 
-    transactions = await crud.investment_transaction.get_by_holding(
-        db,
-        holding_id=holding.id,
-        owner_id=holding.owner_id,
-        skip=0,
-        limit=1,
-    )
-    if transactions:
-        fail_investment_event(
-            request, reason="holding_has_immutable_ledger", stage="immutability_check"
-        )
-        raise HTTPException(
-            status_code=409,
-            detail="A holding with investment transactions cannot be deleted",
-        )
-
     add_investment_context(
         request,
         account_id=account_id,
@@ -452,6 +434,9 @@ async def delete_holding(
         symbol=asset.symbol,
     )
     with investment_stage(request, "database_write"):
+        deleted_transactions = await ledger.delete_holding_ledger(
+            db, holding, rate=usd_mxn_rate
+        )
         await crud.holding.remove_with_commit(db, id=holding_id, commit=False)
 
         # Recalculate account total_investments after deletion
@@ -461,6 +446,6 @@ async def delete_holding(
     with investment_stage(request, "commit"):
         await db.commit()
 
-    complete_investment_event(request)
+    complete_investment_event(request, result_count=deleted_transactions)
 
     return HoldingDeletionResponse(message=f"Holding for {asset.symbol} deleted")

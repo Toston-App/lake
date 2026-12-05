@@ -12,11 +12,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,8 +30,10 @@ from app.schemas.asset import AssetCreate
 from app.schemas.holding import HoldingCreate
 from app.schemas.investment_transaction import (
     InvestmentTransactionCreate,
+    InvestmentTransactionEdit,
     TransactionWithAssetCreate,
 )
+from app.services import snapshot_history
 from app.services.asset_resolver import AssetResolverService
 from app.services.errors import ServiceError
 from app.services.investment_rate_limiter import enforce_investment_rate_limit
@@ -113,28 +118,24 @@ async def update_cash_balance_from_transaction(
     transaction: models.InvestmentTransaction,
     balance_currency: Currency,
     usd_mxn_rate: Decimal,
+    reverse: bool = False,
 ) -> None:
+    """Move the account and user cash balance by the transaction's cash effect.
+
+    ``reverse`` undoes a transaction's effect (for edits and deletes).
+    """
+    delta = _cash_delta(
+        transaction, balance_currency=balance_currency, usd_mxn_rate=usd_mxn_rate
+    )
+    if reverse:
+        delta = -delta
+
     account = await crud.account.get_for_update_by_id(
         db, owner_id=owner_id, id=account_id
     )
     user = await crud.user.get_for_update(db, user_id=owner_id)
     if account is None or user is None:
         raise LedgerError(404, "Account or user not found", "account_not_found")
-
-    amount = transaction.total_amount
-    if transaction.transaction_type == TransactionType.BUY:
-        amount += transaction.fees
-    converted_amount = convert_amount(
-        amount,
-        from_currency=transaction.currency,
-        to_currency=balance_currency,
-        usd_mxn_rate=usd_mxn_rate,
-    )
-    delta = (
-        -converted_amount
-        if transaction.transaction_type == TransactionType.BUY
-        else converted_amount
-    )
 
     account_balance = Decimal(str(account.current_balance or 0)) + delta
     user_balance = Decimal(str(user.balance_total or 0)) + delta
@@ -212,6 +213,122 @@ async def validate_transaction_against_holding(
         )
 
 
+@dataclass(frozen=True)
+class LedgerEntry:
+    """A transaction's ledger fields, frozen so a ledger can be compared before
+    and after a change (the ORM rows are edited in place)."""
+
+    id: int | None
+    transaction_type: TransactionType
+    quantity: Decimal
+    price_per_unit: Decimal
+    total_amount: Decimal
+    fees: Decimal
+    currency: Currency
+    exchange_rate_to_usd: Decimal | None
+    exchange_rate_to_mxn: Decimal | None
+    executed_at: datetime
+    created_at: datetime | None
+
+
+def ledger_entries(
+    transactions: list[models.InvestmentTransaction],
+) -> list[LedgerEntry]:
+    return [
+        LedgerEntry(
+            id=t.id,
+            transaction_type=t.transaction_type,
+            quantity=t.quantity,
+            price_per_unit=t.price_per_unit,
+            total_amount=t.total_amount,
+            fees=t.fees,
+            currency=t.currency,
+            exchange_rate_to_usd=t.exchange_rate_to_usd,
+            exchange_rate_to_mxn=t.exchange_rate_to_mxn,
+            executed_at=t.executed_at,
+            created_at=t.created_at,
+        )
+        for t in transactions
+    ]
+
+
+# Replay works on ORM rows and frozen entries alike.
+LedgerRow = models.InvestmentTransaction | LedgerEntry
+
+
+def transaction_rate(transaction: LedgerRow) -> Decimal | None:
+    """The USD to MXN rate stored on a transaction when it was recorded."""
+    if (
+        transaction.currency == Currency.USD
+        and transaction.exchange_rate_to_mxn is not None
+    ):
+        return transaction.exchange_rate_to_mxn
+    if (
+        transaction.currency == Currency.MXN
+        and transaction.exchange_rate_to_usd is not None
+        and transaction.exchange_rate_to_usd > 0
+    ):
+        return Decimal("1") / transaction.exchange_rate_to_usd
+    return None
+
+
+def apply_to_position(
+    quantity: Decimal,
+    total_invested: Decimal,
+    transaction: LedgerRow,
+    *,
+    cost_currency: Currency,
+    usd_mxn_rate: Decimal,
+) -> tuple[Decimal, Decimal]:
+    """A position's (quantity, total invested) after one transaction."""
+    kind = transaction.transaction_type
+
+    def acquisition_cost() -> Decimal:
+        # Acquisition fees increase cost basis, expressed in cost_currency.
+        return convert_amount(
+            transaction.total_amount + transaction.fees,
+            from_currency=transaction.currency,
+            to_currency=cost_currency,
+            usd_mxn_rate=usd_mxn_rate,
+        )
+
+    if kind == TransactionType.BUY:
+        new_quantity = quantity + transaction.quantity
+        new_total_invested = total_invested + acquisition_cost()
+    elif kind in (TransactionType.SELL, TransactionType.TRANSFER_OUT):
+        if transaction.quantity > quantity:
+            on = transaction.executed_at.date().isoformat()
+            raise LedgerError(
+                400,
+                f"Cannot remove {transaction.quantity} units on {on}. "
+                f"Only {quantity} held then.",
+                "position_rule_violation",
+            )
+        # Proportionally reduce the invested amount.
+        new_quantity = quantity - transaction.quantity
+        new_total_invested = total_invested - (
+            total_invested * (transaction.quantity / quantity)
+        )
+    elif kind == TransactionType.SPLIT:
+        # transaction.quantity is the ratio (4 for a 4:1 split); total invested
+        # stays, average cost drops.
+        if transaction.quantity <= 0:
+            raise LedgerError(
+                400, "Split ratio must be positive", "position_rule_violation"
+            )
+        new_quantity = quantity * transaction.quantity
+        new_total_invested = total_invested
+    elif kind == TransactionType.TRANSFER_IN:
+        new_quantity = quantity + transaction.quantity
+        new_total_invested = total_invested + acquisition_cost()
+    else:
+        # Dividends don't affect quantity or cost basis.
+        return quantity, total_invested
+
+    validate_holding_state(new_quantity, new_total_invested)
+    return new_quantity, new_total_invested
+
+
 async def update_holding_from_transaction(
     db: AsyncSession,
     holding: models.Holding,
@@ -220,70 +337,15 @@ async def update_holding_from_transaction(
     commit: bool = True,
 ) -> None:
     """Update holding metrics after a transaction."""
-    if transaction.transaction_type == TransactionType.BUY:
-        # Acquisition fees increase cost basis, expressed in cost_currency.
-        acquisition_cost = convert_amount(
-            transaction.total_amount + transaction.fees,
-            from_currency=transaction.currency,
-            to_currency=holding.cost_currency,
-            usd_mxn_rate=usd_mxn_rate,
-        )
-        new_quantity = holding.quantity + transaction.quantity
-        new_total_invested = holding.total_invested + acquisition_cost
-
-    elif transaction.transaction_type == TransactionType.SELL:
-        # Decrease quantity, proportionally reduce invested amount
-        if transaction.quantity > holding.quantity:
-            raise LedgerError(
-                400,
-                f"Cannot sell {transaction.quantity} shares. Only {holding.quantity} available.",
-                "position_rule_violation",
-            )
-        proportion_sold = transaction.quantity / holding.quantity
-        new_quantity = holding.quantity - transaction.quantity
-        new_total_invested = holding.total_invested - (
-            holding.total_invested * proportion_sold
-        )
-
-    elif transaction.transaction_type == TransactionType.DIVIDEND:
-        # Dividends don't affect quantity or cost basis.
+    if transaction.transaction_type == TransactionType.DIVIDEND:
         return
-
-    elif transaction.transaction_type == TransactionType.SPLIT:
-        # Stock split: multiply quantity; total invested stays, average cost
-        # drops. transaction.quantity is the ratio (4 for a 4:1 split).
-        new_quantity = holding.quantity * transaction.quantity
-        new_total_invested = holding.total_invested
-
-    elif transaction.transaction_type in (
-        TransactionType.TRANSFER_IN,
-        TransactionType.TRANSFER_OUT,
-    ):
-        # Transfers: adjust quantity without changing cost basis per share
-        multiplier = (
-            1 if transaction.transaction_type == TransactionType.TRANSFER_IN else -1
-        )
-        new_quantity = holding.quantity + (transaction.quantity * multiplier)
-        if new_quantity < 0:
-            raise LedgerError(
-                400,
-                "Transfer would result in negative quantity.",
-                "position_rule_violation",
-            )
-        if transaction.transaction_type == TransactionType.TRANSFER_IN:
-            new_total_invested = holding.total_invested + convert_amount(
-                transaction.total_amount + transaction.fees,
-                from_currency=transaction.currency,
-                to_currency=holding.cost_currency,
-                usd_mxn_rate=usd_mxn_rate,
-            )
-        else:
-            proportion = transaction.quantity / holding.quantity
-            new_total_invested = holding.total_invested * (1 - proportion)
-    else:
-        return
-
-    validate_holding_state(new_quantity, new_total_invested)
+    new_quantity, new_total_invested = apply_to_position(
+        holding.quantity,
+        holding.total_invested,
+        transaction,
+        cost_currency=holding.cost_currency,
+        usd_mxn_rate=usd_mxn_rate,
+    )
     await crud.holding.recalculate_cost_basis(
         db,
         holding=holding,
@@ -291,6 +353,242 @@ async def update_holding_from_transaction(
         new_total_invested=new_total_invested,
         usd_mxn_rate=usd_mxn_rate,
         commit=commit,
+    )
+
+
+def replay_position(
+    transactions: Sequence[LedgerRow],
+    *,
+    cost_currency: Currency,
+    fallback_rate: Decimal,
+) -> tuple[Decimal, Decimal]:
+    """(quantity, total invested) from replaying `transactions` in date order.
+
+    Each transaction converts at the rate stored on it. Raises LedgerError when
+    a step would remove more units than were held at that date.
+    """
+    quantity, total_invested = Decimal("0"), Decimal("0")
+    for transaction in sorted(transactions, key=ledger_order):
+        quantity, total_invested = apply_to_position(
+            quantity,
+            total_invested,
+            transaction,
+            cost_currency=cost_currency,
+            usd_mxn_rate=transaction_rate(transaction) or fallback_rate,
+        )
+    return quantity, total_invested
+
+
+def ledger_order(transaction: LedgerRow) -> tuple[datetime, int]:
+    # Unsaved rows (no id yet) sort after saved ones on the same instant.
+    return (transaction.executed_at, transaction.id or 2**63)
+
+
+# Positions are compared at this precision: replay and stored values can
+# differ in the last digits of proportional sells.
+POSITION_TOLERANCE = Decimal("0.000001")
+
+
+def same_position(a: tuple[Decimal, Decimal], b: tuple[Decimal, Decimal]) -> bool:
+    return all(abs(x - y) <= POSITION_TOLERANCE for x, y in zip(a, b, strict=True))
+
+
+def opening_position(
+    transactions: Sequence[LedgerRow],
+    *,
+    current: tuple[Decimal, Decimal],
+    cost_currency: Currency,
+    fallback_rate: Decimal,
+) -> tuple[Decimal, Decimal] | None:
+    """The position held before `transactions` that leads to `current`.
+
+    Walks the transactions backwards from the stored position. None when no
+    valid opening explains it (for example the stored quantity is lower than
+    the transactions alone produce).
+    """
+    quantity, total_invested = current
+    for transaction in sorted(transactions, key=ledger_order, reverse=True):
+        rate = transaction_rate(transaction) or fallback_rate
+        kind = transaction.transaction_type
+        if kind in (TransactionType.BUY, TransactionType.TRANSFER_IN):
+            quantity -= transaction.quantity
+            total_invested -= convert_amount(
+                transaction.total_amount + transaction.fees,
+                from_currency=transaction.currency,
+                to_currency=cost_currency,
+                usd_mxn_rate=rate,
+            )
+        elif kind in (TransactionType.SELL, TransactionType.TRANSFER_OUT):
+            before = quantity + transaction.quantity
+            # A full sale leaves no trace of the cost it removed; any cost
+            # works for the opening then, since the sale removes all of it.
+            total_invested = (
+                total_invested * before / quantity
+                if quantity > 0
+                else before * transaction.price_per_unit
+            )
+            quantity = before
+        elif kind == TransactionType.SPLIT:
+            quantity /= transaction.quantity
+        if quantity < -POSITION_TOLERANCE:
+            return None
+    if total_invested < -POSITION_TOLERANCE:
+        return None
+    return max(quantity, Decimal("0")), max(total_invested, Decimal("0"))
+
+
+OPENING_NOTE = "Opening position"
+
+
+def opening_date(
+    holding: models.Holding, transactions: Sequence[LedgerRow]
+) -> datetime:
+    """When an opening position is dated: before the first transaction, and
+    no later than the holding was created."""
+    first = min((t.executed_at for t in transactions), default=None)
+    created = holding.created_at or datetime.now(timezone.utc)
+    return min(first - timedelta(seconds=1), created) if first else created
+
+
+async def ensure_ledger_backed(
+    db: AsyncSession,
+    holding: models.Holding,
+    transactions: list[models.InvestmentTransaction],
+    *,
+    rate: Decimal,
+) -> list[models.InvestmentTransaction]:
+    """Make the holding's position follow from its transactions.
+
+    Holdings created before positions were ledger-backed, or edited by hand,
+    hold units no transaction explains. Record those as an opening transfer in,
+    dated before the first transaction, so a replay reproduces the holding.
+    Returns the transactions including any opening that was added.
+    """
+    stored = (holding.quantity, holding.total_invested)
+    try:
+        replayed = replay_position(
+            transactions, cost_currency=holding.cost_currency, fallback_rate=rate
+        )
+    except LedgerError:
+        replayed = None
+    if replayed is not None and same_position(replayed, stored):
+        return transactions
+
+    opening = opening_position(
+        transactions,
+        current=stored,
+        cost_currency=holding.cost_currency,
+        fallback_rate=rate,
+    )
+    if opening is None or opening[0] <= 0:
+        raise LedgerError(
+            409,
+            "This holding's position doesn't match its transactions, so it "
+            "can't be changed safely.",
+            "holding_out_of_sync",
+        )
+    executed_at = opening_date(holding, transactions)
+    quantity, cost = opening
+    asset = await crud.asset.get(db, id=holding.asset_id)
+    asset_currency = asset.currency
+    price = convert_amount(
+        cost / quantity,
+        from_currency=holding.cost_currency,
+        to_currency=asset_currency,
+        usd_mxn_rate=rate,
+    )
+    opening_tx = await crud.investment_transaction.create_with_owner(
+        db,
+        obj_in=InvestmentTransactionCreate(
+            holding_id=holding.id,
+            account_id=holding.account_id,
+            transaction_type=TransactionType.TRANSFER_IN,
+            quantity=quantity,
+            price_per_unit=price,
+            executed_at=executed_at,
+            notes=OPENING_NOTE,
+            **_server_fx_fields(asset_currency, rate),
+        ),
+        owner_id=holding.owner_id,
+        idempotency_key=f"opening:{holding.id}:{uuid.uuid4().hex}",
+        request_fingerprint=OPENING_NOTE,
+        commit=False,
+    )
+    return [*transactions, opening_tx]
+
+
+async def holding_transactions(
+    db: AsyncSession, holding: models.Holding
+) -> list[models.InvestmentTransaction]:
+    result = await db.execute(
+        select(models.InvestmentTransaction).where(
+            models.InvestmentTransaction.holding_id == holding.id,
+            models.InvestmentTransaction.owner_id == holding.owner_id,
+        )
+    )
+    return list(result.scalars().all())
+
+
+async def rebuild_holding(
+    db: AsyncSession,
+    holding: models.Holding,
+    transactions: list[models.InvestmentTransaction],
+    *,
+    rate: Decimal,
+) -> None:
+    """Set the holding's position to the replay of `transactions`. No commit."""
+    quantity, total_invested = replay_position(
+        transactions, cost_currency=holding.cost_currency, fallback_rate=rate
+    )
+    was_empty = holding.quantity <= 0
+    await crud.holding.recalculate_cost_basis(
+        db,
+        holding=holding,
+        new_quantity=quantity,
+        new_total_invested=total_invested,
+        usd_mxn_rate=rate,
+        commit=False,
+    )
+    if was_empty and quantity > 0:
+        # No per-unit value to scale from: value it at the latest known price.
+        price = await crud.asset_price.get_latest_by_asset(
+            db, asset_id=holding.asset_id
+        )
+        if price is not None:
+            await crud.holding.update_holding_value(
+                db,
+                holding=holding,
+                current_price=price.price,
+                price_usd=price.price_usd,
+                price_mxn=price.price_mxn,
+                commit=False,
+            )
+            await crud.account.recalculate_total_investments(
+                db, account_id=holding.account_id, commit=False
+            )
+
+
+def _cash_delta(
+    transaction: models.InvestmentTransaction,
+    *,
+    balance_currency: Currency,
+    usd_mxn_rate: Decimal,
+) -> Decimal:
+    """How much the transaction moved cash, in the balance currency.
+
+    A buy spends its cost plus fees; anything else adds its total amount.
+    """
+    amount = transaction.total_amount
+    if transaction.transaction_type == TransactionType.BUY:
+        amount += transaction.fees
+    converted = convert_amount(
+        amount,
+        from_currency=transaction.currency,
+        to_currency=balance_currency,
+        usd_mxn_rate=usd_mxn_rate,
+    )
+    return (
+        -converted if transaction.transaction_type == TransactionType.BUY else converted
     )
 
 
@@ -407,6 +705,10 @@ async def _write_and_apply(
     Returns the transaction and whether it was a concurrent duplicate that
     was recovered instead of written (then nothing else was applied).
     """
+    with stage("ledger_replay"):
+        existing_transactions = await ensure_ledger_backed(
+            db, holding, await holding_transactions(db, holding), rate=rate
+        )
     try:
         with stage("ledger_write"):
             transaction = await crud.investment_transaction.create_with_owner(
@@ -427,8 +729,15 @@ async def _write_and_apply(
         return existing, True
 
     with stage("holding_update"):
-        await update_holding_from_transaction(
-            db, holding, transaction, usd_mxn_rate=rate, commit=False
+        after = [*existing_transactions, transaction]
+        await rebuild_holding(db, holding, after, rate=rate)
+    with stage("history_update"):
+        await snapshot_history.rewrite_holding(
+            db,
+            holding,
+            before=ledger_entries(existing_transactions),
+            after=ledger_entries(after),
+            fallback_rate=rate,
         )
     if balance_currency is not None:
         with stage("cash_balance_update"):
@@ -700,3 +1009,205 @@ async def record_transaction_with_asset(
     return WithAssetResult(
         transaction, asset_created, holding_created, asset.id, holding.id
     )
+
+
+async def _locked_transaction(
+    db: AsyncSession, user: models.User, transaction_id: int
+) -> tuple[models.InvestmentTransaction, models.Holding]:
+    """The user's transaction and its holding, locked for a ledger change."""
+    transaction = await crud.investment_transaction.get_by_id_and_owner(
+        db, transaction_id=transaction_id, owner_id=user.id
+    )
+    if transaction is None:
+        raise LedgerError(404, "Transaction not found", "transaction_not_found")
+    holding = await crud.holding.get_for_update_by_owner(
+        db, holding_id=transaction.holding_id, owner_id=user.id
+    )
+    if holding is None:
+        raise LedgerError(404, "Holding not found", "holding_not_found")
+    return transaction, holding
+
+
+async def _reverse_cash(
+    db: AsyncSession,
+    user: models.User,
+    transaction: models.InvestmentTransaction,
+    *,
+    reverse: bool,
+) -> None:
+    if not transaction.affects_cash_balance:
+        return
+    await update_cash_balance_from_transaction(
+        db,
+        owner_id=user.id,
+        account_id=transaction.account_id,
+        transaction=transaction,
+        balance_currency=cash_balance_currency(user),
+        usd_mxn_rate=transaction_rate(transaction) or await usd_mxn_rate(),
+        reverse=reverse,
+    )
+
+
+def _total_amount(
+    transaction_type: TransactionType,
+    quantity: Decimal,
+    price_per_unit: Decimal,
+    fees: Decimal,
+) -> Decimal:
+    # Same rule as on create: a sell's total is its proceeds after fees.
+    gross = quantity * price_per_unit
+    return gross - fees if transaction_type == TransactionType.SELL else gross
+
+
+async def update_transaction(
+    db: AsyncSession,
+    user: models.User,
+    transaction_id: int,
+    changes: InvestmentTransactionEdit,
+    *,
+    stage: Stage = _no_stage,
+) -> models.InvestmentTransaction:
+    """Edit a transaction and rebuild its holding from the corrected ledger.
+
+    The type, holding, account, currency and exchange rates stay as recorded.
+    Cash moved by the old version is given back and the new version applied.
+    """
+    with stage("fx_lookup"):
+        rate = await usd_mxn_rate()
+    with stage("row_lock"):
+        transaction, holding = await _locked_transaction(db, user, transaction_id)
+    with stage("ledger_replay"):
+        transactions = await ensure_ledger_backed(
+            db, holding, await holding_transactions(db, holding), rate=rate
+        )
+
+    before = ledger_entries(transactions)
+    with stage("cash_balance_update"):
+        await _reverse_cash(db, user, transaction, reverse=True)
+
+    data = changes.dict(exclude_unset=True)
+    for field in ("quantity", "price_per_unit", "fees", "executed_at", "notes"):
+        if field in data and (data[field] is not None or field == "notes"):
+            setattr(transaction, field, data[field])
+    if data.get("affects_cash_balance") is not None:
+        transaction.affects_cash_balance = data["affects_cash_balance"]
+    if transaction.affects_cash_balance:
+        if transaction.transaction_type not in (
+            TransactionType.BUY,
+            TransactionType.SELL,
+        ):
+            raise LedgerError(
+                422,
+                "Cash balance can only be updated for buy or sell transactions",
+                "cash_balance_type",
+            )
+        cash_balance_currency(user)  # refuse before writing if it can't apply
+    transaction.total_amount = _total_amount(
+        transaction.transaction_type,
+        transaction.quantity,
+        transaction.price_per_unit,
+        transaction.fees,
+    )
+    if transaction.total_amount < 0:
+        raise LedgerError(
+            422, "Disposal fees cannot exceed gross proceeds", "invalid_total_amount"
+        )
+    if transaction.total_amount > Decimal("1e30"):
+        raise LedgerError(422, "Transaction total is too large", "invalid_total_amount")
+    transaction.updated_at = datetime.now(timezone.utc)
+    db.add(transaction)
+
+    with stage("holding_update"):
+        await rebuild_holding(db, holding, transactions, rate=rate)
+    with stage("history_update"):
+        await snapshot_history.rewrite_holding(
+            db,
+            holding,
+            before=before,
+            after=ledger_entries(transactions),
+            fallback_rate=rate,
+        )
+    with stage("cash_balance_update"):
+        await _reverse_cash(db, user, transaction, reverse=False)
+    with stage("commit"):
+        await db.commit()
+        await db.refresh(transaction)
+    await invalidate_user_cache(user.id)
+    return transaction
+
+
+async def delete_transaction(
+    db: AsyncSession,
+    user: models.User,
+    transaction_id: int,
+    *,
+    stage: Stage = _no_stage,
+) -> models.InvestmentTransaction:
+    """Delete a transaction, rebuild its holding and give back the cash it moved.
+
+    Refused when the rest of the history no longer adds up, for example when a
+    later sale depends on the deleted buy.
+    """
+    with stage("fx_lookup"):
+        rate = await usd_mxn_rate()
+    with stage("row_lock"):
+        transaction, holding = await _locked_transaction(db, user, transaction_id)
+    with stage("ledger_replay"):
+        transactions = await ensure_ledger_backed(
+            db, holding, await holding_transactions(db, holding), rate=rate
+        )
+    remaining = [t for t in transactions if t.id != transaction.id]
+
+    with stage("holding_update"):
+        await rebuild_holding(db, holding, remaining, rate=rate)
+    with stage("history_update"):
+        await snapshot_history.rewrite_holding(
+            db,
+            holding,
+            before=ledger_entries(transactions),
+            after=ledger_entries(remaining),
+            fallback_rate=rate,
+        )
+    with stage("cash_balance_update"):
+        await _reverse_cash(db, user, transaction, reverse=True)
+    with stage("database_write"):
+        await db.delete(transaction)
+    with stage("commit"):
+        await db.commit()
+    await invalidate_user_cache(user.id)
+    return transaction
+
+
+async def delete_holding_ledger(
+    db: AsyncSession, holding: models.Holding, *, rate: Decimal
+) -> int:
+    """Delete a locked holding's transactions, giving back any cash they moved,
+    and remove the holding from every stored snapshot.
+
+    Returns how many were deleted. Does not delete the holding or commit.
+    """
+    transactions = await holding_transactions(db, holding)
+    try:
+        backed = await ensure_ledger_backed(db, holding, transactions, rate=rate)
+    except LedgerError:
+        # Its history is estimated from the average cost instead.
+        backed = transactions
+    await snapshot_history.rewrite_holding(
+        db,
+        holding,
+        before=ledger_entries(backed),
+        after=[],
+        fallback_rate=rate,
+        every_day=True,
+    )
+    transactions = backed
+    owner = None
+    for transaction in transactions:
+        if transaction.affects_cash_balance:
+            owner = owner or await crud.user.get(db, id=holding.owner_id)
+            await _reverse_cash(db, owner, transaction, reverse=True)
+        await db.delete(transaction)
+    await db.flush()
+    if owner is not None:
+        await invalidate_user_cache(owner.id)
+    return len(transactions)

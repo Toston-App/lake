@@ -15,6 +15,7 @@ from app.schemas.investment_transaction import (
     InvestmentTransaction,
     InvestmentTransactionCreate,
     InvestmentTransactionDeletionResponse,
+    InvestmentTransactionEdit,
     InvestmentTransactionWithAsset,
     TransactionWithAssetCreate,
     TransactionWithAssetResponse,
@@ -273,6 +274,46 @@ async def get_transaction(
     )
 
 
+@router.put("/{transaction_id}", response_model=InvestmentTransaction)
+async def update_transaction(
+    *,
+    request: Request,
+    db: AsyncSession = Depends(deps.async_get_db),
+    transaction_id: int = Path(..., ge=1),
+    changes: InvestmentTransactionEdit,
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    Correct a transaction's quantity, price, fees, date, notes or cash effect.
+
+    The holding is rebuilt by replaying its transactions in date order, so the
+    edit is refused (400) when a sale would then exceed the units held at its
+    date. Cash moved by the old version is given back and the new one applied.
+    """
+    add_investment_context(request, transaction_id=transaction_id)
+    try:
+        transaction = await ledger.update_transaction(
+            db,
+            current_user,
+            transaction_id,
+            changes,
+            stage=lambda name: investment_stage(request, name),
+        )
+    except ServiceError as exc:
+        fail_investment_event(
+            request, reason=exc.reason, stage=getattr(exc, "stage", None)
+        )
+        raise
+    add_investment_context(
+        request,
+        holding_id=transaction.holding_id,
+        account_id=transaction.account_id,
+        transaction_type=transaction.transaction_type,
+    )
+    complete_investment_event(request)
+    return transaction
+
+
 @router.delete(
     "/{transaction_id}", response_model=InvestmentTransactionDeletionResponse
 )
@@ -284,27 +325,29 @@ async def delete_transaction(
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
-    Investment transactions are immutable. Record a correcting transaction instead.
+    Delete a transaction and rebuild its holding from the remaining ones.
+
+    Refused (400) when a later sale depends on the deleted units. Cash the
+    transaction moved is given back.
     """
     add_investment_context(request, transaction_id=transaction_id)
-    with investment_stage(request, "database_query"):
-        if crud.user.is_superuser(current_user):
-            transaction = await crud.investment_transaction.get(db, id=transaction_id)
-        else:
-            transaction = await crud.investment_transaction.get_by_id_and_owner(
-                db, transaction_id=transaction_id, owner_id=current_user.id
-            )
-    if not transaction:
-        fail_investment_event(request, reason="transaction_not_found")
-        raise HTTPException(status_code=404, detail="Transaction not found")
-
-    fail_investment_event(
-        request, reason="transaction_immutable", stage="immutability_check"
+    try:
+        transaction = await ledger.delete_transaction(
+            db,
+            current_user,
+            transaction_id,
+            stage=lambda name: investment_stage(request, name),
+        )
+    except ServiceError as exc:
+        fail_investment_event(
+            request, reason=exc.reason, stage=getattr(exc, "stage", None)
+        )
+        raise
+    add_investment_context(
+        request,
+        holding_id=transaction.holding_id,
+        account_id=transaction.account_id,
+        transaction_type=transaction.transaction_type,
     )
-    raise HTTPException(
-        status_code=409,
-        detail=(
-            "Investment transactions are immutable because deleting one would corrupt "
-            "the holding cost basis. Record a correcting transaction instead."
-        ),
-    )
+    complete_investment_event(request)
+    return InvestmentTransactionDeletionResponse(message="Transaction deleted")

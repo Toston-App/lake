@@ -161,11 +161,13 @@ async def test_get_update_cross_user_and_delete(
         db_session, owner_id=test_user.id, account_id=account.id, asset_id=asset.id
     )
     assert (await client.get(f"{PREFIX}/{holding.id}")).json()["symbol"] == "MUTH"
+    # The position comes from transactions: editing it directly is refused.
     updated = await client.put(
         f"{PREFIX}/{holding.id}", json={"quantity": 5, "avg_cost_basis": 20}
     )
-    assert updated.status_code == 200
-    assert Decimal(updated.json()["total_invested"]) == Decimal("100")
+    assert updated.status_code == 409
+    await db_session.refresh(holding)
+    assert holding.quantity == Decimal("10")
     assert (
         await client.put(f"{PREFIX}/{holding.id}", json={"current_value_usd": 999})
     ).status_code == 422
@@ -186,15 +188,40 @@ async def test_get_update_cross_user_and_delete(
     assert account.total_investments_usd == 0
 
 
-async def test_delete_holding_with_transactions_is_immutable(
+async def test_delete_holding_removes_its_transactions_and_gives_back_cash(
     client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
 ):
     account = await create_test_account(db_session, owner_id=test_user.id)
+    account.current_balance = 1000
+    test_user.balance_total = 1000
+    db_session.add_all([account, test_user])
+    await db_session.commit()
     asset = await create_test_asset(db_session, symbol="LEDGERH")
-    holding = await create_test_holding(
-        db_session, owner_id=test_user.id, account_id=account.id, asset_id=asset.id
+    bought = await client.post(
+        "/api/v1/investments/transactions/with-asset",
+        headers={"Idempotency-Key": "delete-holding-buy"},
+        json={
+            "asset_id": asset.id,
+            "account_id": account.id,
+            "transaction_type": "buy",
+            "quantity": "2",
+            "price_per_unit": "100",
+            "affects_cash_balance": True,
+            "executed_at": "2026-01-02T00:00:00+00:00",
+        },
     )
-    await create_test_investment_transaction(
-        db_session, owner_id=test_user.id, account_id=account.id, holding_id=holding.id
+    assert bought.status_code == 200, bought.text
+    await db_session.refresh(account)
+    assert account.current_balance == 800
+
+    holding_id = bought.json()["holding_id"]
+    assert (await client.delete(f"{PREFIX}/{holding_id}")).status_code == 200
+
+    await db_session.refresh(account)
+    await db_session.refresh(test_user)
+    assert account.current_balance == 1000
+    assert test_user.balance_total == 1000
+    listed = await client.get(
+        f"/api/v1/investments/transactions?holding_id={holding_id}"
     )
-    assert (await client.delete(f"{PREFIX}/{holding.id}")).status_code == 409
+    assert listed.json() == []

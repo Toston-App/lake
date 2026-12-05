@@ -136,3 +136,32 @@ def test_fx_only_move_counts_as_market_gain():
     assert result.absolute_return == Decimal("200")
     assert result.net_contributions == Decimal("0")
     assert round(result.percentage_return, 4) == Decimal("11.1111")
+
+
+def test_money_weighted_return_without_flows_is_simple_return():
+    result = compute_performance(
+        [v(0, 1000, {1: (10, 1000)}), v(10, 1100, {1: (10, 1100)})], []
+    )
+    assert result.money_weighted_return == Decimal("10")
+
+
+def test_money_weighted_return_follows_money_when_twr_disagrees():
+    # $100 halves, then $1,000 is added and the whole $1,050 gains 10%.
+    result = compute_performance(
+        [
+            v(0, 100, {1: (1, 100)}),
+            v(10, 50, {1: (1, 50)}),
+            v(11, 1050, {1: (21, 1050)}),
+            v(21, 1155, {1: (21, 1155)}),
+        ],
+        [],
+    )
+    assert result.absolute_return == Decimal("55")
+    assert round(result.percentage_return, 4) == Decimal("-45.0000")
+    # Capital at work: 100 + 1000 weighted by the 10.5 of 21 days it was in.
+    assert round(result.money_weighted_return, 4) == Decimal("9.1667")
+
+
+def test_money_weighted_return_is_zero_without_capital():
+    result = compute_performance([v(0, 0, {}), v(1, 0, {})], [])
+    assert result.money_weighted_return == 0

@@ -16,6 +16,12 @@ Known approximations:
 - Dividends are not counted as return.
 - Splits are detected only via SPLIT transactions. A split entered by editing
   quantity with PUT /holdings shows as one day with a large loss.
+
+The money-weighted return (Modified Dietz) divides the same absolute return by
+the capital at work: the start value plus each net contribution weighted by the
+share of the period it was invested. It answers "what did my money earn" and,
+unlike the time-weighted return, always has the sign of the absolute return.
+Contributions are placed halfway between the two valuations they fall between.
 """
 
 from __future__ import annotations
@@ -52,7 +58,8 @@ class SplitEvent:
 class PerformanceResult:
     absolute_return: Decimal
     net_contributions: Decimal
-    percentage_return: Decimal  # percent, e.g. 12.5
+    percentage_return: Decimal  # time-weighted, percent, e.g. 12.5
+    money_weighted_return: Decimal  # Modified Dietz, percent
 
 
 def _split_factor(
@@ -90,19 +97,30 @@ def compute_performance(
 ) -> PerformanceResult:
     """Chain per-pair market gains; `valuations` must be sorted by captured_at."""
     if len(valuations) < 2:
-        return PerformanceResult(ZERO, ZERO, ZERO)
+        return PerformanceResult(ZERO, ZERO, ZERO, ZERO)
+
+    start, end = valuations[0], valuations[-1]
+    span = (end.captured_at - start.captured_at).total_seconds()
 
     growth = ONE
     total_gain = ZERO
+    weighted_flows = ZERO
     for prev, cur in pairwise(valuations):
         gain = market_gain(prev, cur, splits)
         total_gain += gain
         period_return = gain / prev.value if prev.value > 0 else ZERO
         growth *= ONE + period_return
 
-    start, end = valuations[0], valuations[-1]
+        flow = (cur.value - prev.value) - gain
+        if flow and span > 0:
+            midpoint = prev.captured_at + (cur.captured_at - prev.captured_at) / 2
+            remaining = (end.captured_at - midpoint).total_seconds()
+            weighted_flows += flow * Decimal(str(remaining / span))
+
+    capital = start.value + weighted_flows
     return PerformanceResult(
         absolute_return=total_gain,
         net_contributions=(end.value - start.value) - total_gain,
         percentage_return=(growth - ONE) * 100,
+        money_weighted_return=total_gain / capital * 100 if capital > 0 else ZERO,
     )
