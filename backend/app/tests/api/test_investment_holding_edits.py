@@ -207,3 +207,39 @@ async def test_edit_refuses_non_positive_quantity(
 
     assert (await _edit(client, created["id"], quantity=0)).status_code == 422
     assert (await _holding(db_session, created["id"])).quantity == 10
+
+
+async def test_edit_with_earlier_transactions_keeps_the_requested_cost(
+    client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
+):
+    # Added today, then older history backfilled: the opening is the latest
+    # entry until the edit moves it before them.
+    account = await create_test_account(db_session, owner_id=test_user.id)
+    asset = await create_test_asset(db_session, symbol="EDITBACKFILL")
+    created = await _create(client, account, asset, quantity=10, cost=100)
+    now = datetime.now(timezone.utc)
+    for kind, quantity, price, days_ago in (
+        ("buy", "10", "50", 10),
+        ("sell", "5", "80", 5),
+    ):
+        response = await client.post(
+            f"{TX}/with-asset",
+            headers={"Idempotency-Key": f"backfill-{kind}"},
+            json={
+                "asset_id": asset.id,
+                "account_id": account.id,
+                "transaction_type": kind,
+                "quantity": quantity,
+                "price_per_unit": price,
+                "executed_at": (now - timedelta(days=days_ago)).isoformat(),
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    response = await _edit(client, created["id"], quantity=20, avg_cost_basis=100)
+    assert response.status_code == 200, response.text
+    holding = await _holding(db_session, created["id"])
+    assert holding.quantity == 20
+    assert holding.avg_cost_basis == 100
+    opening, *_ = await _transactions(db_session, created["id"])
+    assert opening.notes == OPENING_NOTE

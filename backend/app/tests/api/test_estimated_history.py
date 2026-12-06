@@ -323,3 +323,20 @@ async def test_sync_usd_mxn_upserts_rates(db_session: AsyncSession, monkeypatch)
     assert fetch.await_args.args == (price_history.USD_MXN_TICKER,)
     rates = await price_history.usd_mxn_rates(db_session, since=None)
     assert rates == [(date(2026, 12, 1), Decimal("19.5"))]
+
+
+async def test_sync_stores_histories_longer_than_one_query(
+    db_session: AsyncSession, monkeypatch
+):
+    # asyncpg caps a query at 32767 parameters; KO alone has 16,000+ days.
+    asset = await create_test_asset(db_session, symbol="LONGHIST")
+    closes = [
+        (date(1962, 1, 1) + timedelta(days=n), Decimal("1")) for n in range(12_000)
+    ]
+    monkeypatch.setattr(
+        YahooFinanceService, "get_daily_closes", AsyncMock(return_value=closes)
+    )
+
+    stored = await price_history.sync_asset(db_session, asset, today=date(2026, 12, 7))
+    assert stored == 12_000
+    assert await _close_count(db_session, asset.id) == 12_000

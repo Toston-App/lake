@@ -593,6 +593,12 @@ async def set_position(
             kept, *extra = openings
             for old in extra:
                 await db.delete(old)
+            # The opening is computed as held before every other transaction;
+            # a holding opened before its backfilled history must move there,
+            # or the replay lands on a different cost.
+            if others:
+                first = min(t.executed_at for t in others)
+                kept.executed_at = min(kept.executed_at, first - timedelta(seconds=1))
             asset_currency, kept.price_per_unit = await _opening_price(
                 db, holding, opening, rate=rate
             )

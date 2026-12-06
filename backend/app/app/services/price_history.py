@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 HISTORY_MARKETS = frozenset({Market.BMV, Market.NYSE, Market.NASDAQ})
 USD_MXN_TICKER = "MXN=X"
 REFETCH_WINDOW = timedelta(days=7)
+# Rows per INSERT: asyncpg allows at most 32767 parameters per query, and a
+# full history can run past 16,000 days (KO since 1962).
+WRITE_BATCH = 5000
 # How far back a close still prices a day with no trading (weekends, holidays).
 FILL_LOOKBACK = timedelta(days=7)
 # Closes older than this before the last one are kept one per week.
@@ -39,6 +42,10 @@ def _fetch_start(last_day: date | None, today: date) -> date | None:
     if last_day >= today - timedelta(days=1):
         return today
     return last_day - REFETCH_WINDOW
+
+
+def _batches(rows: list[tuple[date, Decimal]]) -> list[list[tuple[date, Decimal]]]:
+    return [rows[i : i + WRITE_BATCH] for i in range(0, len(rows), WRITE_BATCH)]
 
 
 async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> int:
@@ -60,25 +67,27 @@ async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> int:
         YahooFinanceService.get_yahoo_ticker(asset.symbol, asset.market),
         start=start,
     )
-    if not closes:
-        return 0
-    stmt = insert(AssetDailyClose).values(
-        [
-            {
-                "asset_id": asset.id,
-                "day": day,
-                "close": close,
-                "currency": asset.currency,
-            }
-            for day, close in closes
-        ]
-    )
-    await db.execute(
-        stmt.on_conflict_do_update(
-            constraint="uq_asset_daily_close_asset_day",
-            set_={"close": stmt.excluded.close, "currency": stmt.excluded.currency},
+    for batch in _batches(closes):
+        stmt = insert(AssetDailyClose).values(
+            [
+                {
+                    "asset_id": asset.id,
+                    "day": day,
+                    "close": close,
+                    "currency": asset.currency,
+                }
+                for day, close in batch
+            ]
         )
-    )
+        await db.execute(
+            stmt.on_conflict_do_update(
+                constraint="uq_asset_daily_close_asset_day",
+                set_={
+                    "close": stmt.excluded.close,
+                    "currency": stmt.excluded.currency,
+                },
+            )
+        )
     return len(closes)
 
 
@@ -90,16 +99,16 @@ async def sync_usd_mxn(db: AsyncSession, *, today: date) -> int:
         return 0
 
     rates = await YahooFinanceService.get_daily_closes(USD_MXN_TICKER, start=start)
-    if not rates:
-        return 0
-    stmt = insert(UsdMxnDailyRate).values(
-        [{"day": day, "rate": rate} for day, rate in rates]
-    )
-    await db.execute(
-        stmt.on_conflict_do_update(
-            index_elements=[UsdMxnDailyRate.day], set_={"rate": stmt.excluded.rate}
+    for batch in _batches(rates):
+        stmt = insert(UsdMxnDailyRate).values(
+            [{"day": day, "rate": rate} for day, rate in batch]
         )
-    )
+        await db.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[UsdMxnDailyRate.day],
+                set_={"rate": stmt.excluded.rate},
+            )
+        )
     return len(rates)
 
 
