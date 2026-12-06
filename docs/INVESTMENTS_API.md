@@ -140,7 +140,8 @@ superusers keep access there.
 - A holding's quantity and cost come only from its transactions. Creating, editing or
   deleting a transaction rebuilds the holding by replaying all of its transactions in
   `executed_at` order; a change that would sell more units than were held at a date is
-  refused with `400`.
+  refused with `400`. Editing a holding's quantity or cost rewrites its opening position
+  rather than the position itself.
 - Stored portfolio history follows the same ledger. A transaction recorded with a past
   date, edited or deleted rewrites the holding's position in every daily snapshot from
   the earliest affected date on, in the same database transaction. Each rewritten day
@@ -932,11 +933,51 @@ const holding = await apiCall('/holdings/1');
 
 ---
 
+#### Holding Price History
+
+The holding's asset closing prices over a period, ending at its latest price, with the
+holding's average cost per unit to compare against. Closes are split-adjusted, and so is
+the average cost, since it is per unit held now. One point per day for the last year,
+one per week before that.
+
+**Endpoint:** `GET /holdings/{holding_id}/history`
+
+**Query Parameters:**
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `period` | string | `1Y` | One of `1W`, `1M`, `3M`, `6M`, `YTD`, `1Y`, `ALL` |
+
+**Response Schema:**
+
+```typescript
+interface HoldingPriceHistory {
+  holding_id: number;
+  period: "1W" | "1M" | "3M" | "6M" | "YTD" | "1Y" | "ALL";
+  currency: Currency; // the asset's currency; every price is in it
+  // "pending": history not synced yet (the snapshot worker stores it within the
+  // hour); "unsupported": no price history for this market (crypto, CETES, manual).
+  history: "available" | "pending" | "unsupported";
+  avg_cost: number | null; // null when the holding is empty
+  avg_cost_converted: boolean; // cost currency differs; converted at today's rate
+  change: number | null; // last price minus the first in the period
+  change_pct: number | null;
+  points: { date: string; price: number }[]; // empty unless history is "available"
+}
+```
+
+---
+
 #### 4. Update Holding
 
-Quantity and cost basis can't be edited here: they come from the holding's transactions,
-and a direct edit would make the two disagree. Sending `quantity` or `avg_cost_basis`
-returns `409 Conflict`; record, edit or delete a transaction instead.
+Editing `quantity` or `avg_cost_basis` rewrites the holding's opening position (its
+"Opening position" transfer in) so that its transactions replay to the new position.
+Its other transactions stay as recorded, and stored history is rewritten from the
+opening's date, as for a transaction edit. An omitted field keeps its current value.
+When the other transactions alone reach the new quantity, the opening is removed. When
+they already hold more than it, the edit is refused with `409 Conflict`; edit or delete
+a transaction instead. `quantity` must be positive (`422`); delete the holding to
+remove it.
 
 Valuation, gain/loss, total-invested, ownership, account, and asset fields are server-owned
 and are rejected if supplied.
@@ -947,6 +988,8 @@ and are rejected if supplied.
 
 ```typescript
 interface HoldingUpdate {
+  quantity?: number;
+  avg_cost_basis?: number; // in cost_currency
   cost_currency?: Currency;
 }
 ```
@@ -1732,6 +1775,7 @@ interface PerformanceDataPoint {
   invested: number;
   gain_loss: number; // value - invested
   gain_loss_pct: number;
+  estimated: boolean; // valued from price history, not a stored snapshot
 }
 
 interface PortfolioPerformance {
@@ -1761,6 +1805,24 @@ amount ("what my money earned"). The time-weighted `percentage_return` can have 
 opposite sign when money is added before a good stretch or after a bad one; use it to
 compare against a benchmark.
 
+**Estimated history.** Stored history starts on the first day the snapshot worker saw
+the portfolio. For the days before that, `data_points` starts with points where
+`estimated` is `true`: the positions the ledger implies on each day, valued at that
+day's closing price and USD/MXN rate. An opening position has no real purchase date, so
+a holding opened before the first stored valuation counts as held for as far back as
+prices go; dated buys, sells and splits apply on their dates. The estimate starts on the
+first day every such holding's asset has a price, and is one point per day for the last
+year and one per week before that. Holdings with no price history (crypto, CETES, manual
+assets) are left out of estimated points, value and cost alike.
+
+Estimated points are for the chart only. `start_date`, `start_value` and every return
+field cover stored snapshots and today's live value, so a portfolio entered today shows
+an estimated line and returns of 0.
+
+Closing prices come from Yahoo Finance for BMV, NYSE and NASDAQ assets. The portfolio
+snapshot worker stores each held asset's full history on its first run after the asset
+is held, then refreshes the last week each run; until then a new asset has no estimate.
+
 **Example:**
 
 ```javascript
@@ -1782,9 +1844,9 @@ const performance = await apiCall('/portfolio/performance?period=3M&currency=MXN
   "percentage_return": 10.00,
   "money_weighted_return": 7.84,
   "data_points": [
-    { "date": "2024-01-01", "value": 1000.00, "invested": 1000.00, "gain_loss": 0.00, "gain_loss_pct": 0.00 },
-    { "date": "2024-01-02", "value": 1100.00, "invested": 1000.00, "gain_loss": 100.00, "gain_loss_pct": 10.00 },
-    { "date": "2024-01-03", "value": 2200.00, "invested": 2100.00, "gain_loss": 100.00, "gain_loss_pct": 4.76 }
+    { "date": "2024-01-01", "value": 1000.00, "invested": 1000.00, "gain_loss": 0.00, "gain_loss_pct": 0.00, "estimated": false },
+    { "date": "2024-01-02", "value": 1100.00, "invested": 1000.00, "gain_loss": 100.00, "gain_loss_pct": 10.00, "estimated": false },
+    { "date": "2024-01-03", "value": 2200.00, "invested": 2100.00, "gain_loss": 100.00, "gain_loss_pct": 4.76, "estimated": false }
   ]
 }
 ```

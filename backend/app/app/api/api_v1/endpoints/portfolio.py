@@ -3,7 +3,7 @@ Portfolio analytics endpoints for the Investment Dashboard.
 """
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -32,10 +32,12 @@ from app.schemas.portfolio import (
     TopHoldingsResponse,
 )
 from app.services import investments as investment_service
+from app.services.estimated_history import estimated_points
 from app.services.portfolio_performance import (
     SplitEvent,
     Valuation,
     compute_performance,
+    period_start,
 )
 from app.services.portfolio_snapshot import (
     PortfolioTotals,
@@ -566,24 +568,6 @@ async def get_top_holdings(
     )
 
 
-_PERIOD_DAYS = {
-    PerformancePeriod.ONE_WEEK: 7,
-    PerformancePeriod.ONE_MONTH: 30,
-    PerformancePeriod.THREE_MONTHS: 90,
-    PerformancePeriod.SIX_MONTHS: 182,
-    PerformancePeriod.ONE_YEAR: 365,
-}
-
-
-def _period_start(period: PerformancePeriod, today: date) -> date | None:
-    """First day of the window; None means no lower bound (ALL)."""
-    if period == PerformancePeriod.ALL:
-        return None
-    if period == PerformancePeriod.YEAR_TO_DATE:
-        return date(today.year, 1, 1)
-    return today - timedelta(days=_PERIOD_DAYS[period])
-
-
 def _snapshot_valuation(snapshot: PortfolioSnapshot, currency: Currency) -> Valuation:
     in_usd = currency == Currency.USD
     return Valuation(
@@ -621,6 +605,21 @@ def _live_valuation(
     )
 
 
+def _data_point(
+    day: date, value: Decimal, invested: Decimal, *, estimated: bool = False
+) -> PerformanceDataPoint:
+    gain_loss = value - invested
+    gain_loss_pct = gain_loss / invested * 100 if invested > 0 else ZERO
+    return PerformanceDataPoint(
+        date=day,
+        value=round(value, 2),
+        invested=round(invested, 2),
+        gain_loss=round(gain_loss, 2),
+        gain_loss_pct=round(gain_loss_pct, 2),
+        estimated=estimated,
+    )
+
+
 @router.get("/performance", response_model=PortfolioPerformance)
 async def get_portfolio_performance(
     request: Request,
@@ -633,7 +632,7 @@ async def get_portfolio_performance(
     Get portfolio value over time and its time-weighted return for a period.
     """
     today = portfolio_today()
-    start = _period_start(period, today)
+    start = period_start(period, today)
 
     with investment_stage(request, "database_query"):
         snapshots = await crud.portfolio_snapshot.get_range(
@@ -675,27 +674,26 @@ async def get_portfolio_performance(
         _live_valuation(compute_portfolio_totals(holdings, rate), rate, currency, today)
     ]
     result = compute_performance(valuations, splits)
-
-    data_points = []
-    for valuation in valuations:
-        gain_loss = valuation.value - valuation.invested
-        gain_loss_pct = (
-            gain_loss / valuation.invested * 100 if valuation.invested > 0 else ZERO
-        )
-        data_points.append(
-            PerformanceDataPoint(
-                date=valuation.day,
-                value=round(valuation.value, 2),
-                invested=round(valuation.invested, 2),
-                gain_loss=round(gain_loss, 2),
-                gain_loss_pct=round(gain_loss_pct, 2),
-            )
-        )
-
     complete_investment_stage(request, "aggregation")
+
+    # Days before the first valuation are drawn from price history.
+    with investment_stage(request, "estimated_history"):
+        estimates = await estimated_points(
+            db,
+            holdings=holdings,
+            currency=currency,
+            start=start,
+            before=valuations[0].day,
+            cutoff=valuations[0].captured_at,
+        )
+    data_points = [
+        _data_point(e.day, e.value, e.invested, estimated=True) for e in estimates
+    ] + [_data_point(v.day, v.value, v.invested) for v in valuations]
+
     complete_investment_event(
         request,
         result_count=len(valuations),
+        estimated_count=len(estimates),
         holdings_count=len(holdings),
     )
     first, last = valuations[0], valuations[-1]

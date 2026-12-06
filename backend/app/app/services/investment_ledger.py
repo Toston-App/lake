@@ -487,23 +487,51 @@ async def ensure_ledger_backed(
             "can't be changed safely.",
             "holding_out_of_sync",
         )
-    executed_at = opening_date(holding, transactions)
+    opening_tx = await _record_opening(
+        db,
+        holding,
+        opening,
+        executed_at=opening_date(holding, transactions),
+        rate=rate,
+    )
+    return [*transactions, opening_tx]
+
+
+async def _opening_price(
+    db: AsyncSession,
+    holding: models.Holding,
+    opening: tuple[Decimal, Decimal],
+    *,
+    rate: Decimal,
+) -> tuple[Currency, Decimal]:
+    """The opening's currency and unit price: its cost per unit, in the asset's
+    currency."""
     quantity, cost = opening
     asset = await crud.asset.get(db, id=holding.asset_id)
-    asset_currency = asset.currency
-    price = convert_amount(
+    return asset.currency, convert_amount(
         cost / quantity,
         from_currency=holding.cost_currency,
-        to_currency=asset_currency,
+        to_currency=asset.currency,
         usd_mxn_rate=rate,
     )
-    opening_tx = await crud.investment_transaction.create_with_owner(
+
+
+async def _record_opening(
+    db: AsyncSession,
+    holding: models.Holding,
+    opening: tuple[Decimal, Decimal],
+    *,
+    executed_at: datetime,
+    rate: Decimal,
+) -> models.InvestmentTransaction:
+    asset_currency, price = await _opening_price(db, holding, opening, rate=rate)
+    return await crud.investment_transaction.create_with_owner(
         db,
         obj_in=InvestmentTransactionCreate(
             holding_id=holding.id,
             account_id=holding.account_id,
             transaction_type=TransactionType.TRANSFER_IN,
-            quantity=quantity,
+            quantity=opening[0],
             price_per_unit=price,
             executed_at=executed_at,
             notes=OPENING_NOTE,
@@ -514,7 +542,89 @@ async def ensure_ledger_backed(
         request_fingerprint=OPENING_NOTE,
         commit=False,
     )
-    return [*transactions, opening_tx]
+
+
+async def set_position(
+    db: AsyncSession,
+    holding: models.Holding,
+    *,
+    quantity: Decimal,
+    avg_cost_basis: Decimal,
+    rate: Decimal,
+    stage: Stage = _no_stage,
+) -> None:
+    """Edit a locked holding's position by rewriting its opening position.
+
+    Its other transactions stay as recorded. The opening becomes the position,
+    held before them, that makes the ledger replay to `quantity` units at
+    `avg_cost_basis` each; it is removed when they reach that alone. Refused
+    when no opening can, because they already hold more than `quantity`.
+    Does not commit.
+    """
+    with stage("ledger_replay"):
+        transactions = await ensure_ledger_backed(
+            db, holding, await holding_transactions(db, holding), rate=rate
+        )
+    before = ledger_entries(transactions)
+    openings = [t for t in transactions if t.notes == OPENING_NOTE]
+    others = [t for t in transactions if t.notes != OPENING_NOTE]
+
+    opening = opening_position(
+        others,
+        current=(quantity, quantity * avg_cost_basis),
+        cost_currency=holding.cost_currency,
+        fallback_rate=rate,
+    )
+    if opening is None:
+        raise LedgerError(
+            409,
+            "This holding's transactions already add up to more than that "
+            "quantity. Edit or delete a transaction instead.",
+            "position_below_transactions",
+            stage="validation",
+        )
+
+    after = list(others)
+    with stage("database_write"):
+        if opening[0] <= 0:
+            for old in openings:
+                await db.delete(old)
+        elif openings:
+            kept, *extra = openings
+            for old in extra:
+                await db.delete(old)
+            asset_currency, kept.price_per_unit = await _opening_price(
+                db, holding, opening, rate=rate
+            )
+            # Priced at today's rate, so replayed at it too.
+            for field, value in _server_fx_fields(asset_currency, rate).items():
+                setattr(kept, field, value)
+            kept.quantity = opening[0]
+            kept.total_amount = kept.quantity * kept.price_per_unit
+            kept.updated_at = datetime.now(timezone.utc)
+            db.add(kept)
+            after.append(kept)
+        else:
+            after.append(
+                await _record_opening(
+                    db,
+                    holding,
+                    opening,
+                    executed_at=opening_date(holding, others),
+                    rate=rate,
+                )
+            )
+
+    with stage("holding_update"):
+        await rebuild_holding(db, holding, after, rate=rate)
+    with stage("history_update"):
+        await snapshot_history.rewrite_holding(
+            db,
+            holding,
+            before=before,
+            after=ledger_entries(after),
+            fallback_rate=rate,
+        )
 
 
 async def holding_transactions(

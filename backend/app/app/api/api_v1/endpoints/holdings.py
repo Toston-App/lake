@@ -2,11 +2,19 @@
 Holdings management endpoints for the Investment Dashboard.
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,20 +26,28 @@ from app.schemas.holding import (
     Holding,
     HoldingCreate,
     HoldingDeletionResponse,
+    HoldingPriceHistory,
+    HoldingPricePoint,
     HoldingUpdate,
     HoldingWithAsset,
 )
+from app.schemas.portfolio import PerformancePeriod
 from app.services import investment_ledger as ledger
 from app.services import investments as investment_service
+from app.services import price_history
 from app.services.asset_resolver import AssetResolverService
 from app.services.currency_converter import CurrencyConverter, CurrencyRateUnavailable
+from app.services.errors import ServiceError
 from app.services.investment_rate_limiter import enforce_investment_rate_limit
+from app.services.portfolio_performance import period_start
+from app.services.portfolio_snapshot import portfolio_today
 from app.utilities.investment_telemetry import (
     add_investment_context,
     complete_investment_event,
     fail_investment_event,
     investment_stage,
 )
+from app.utilities.redis import invalidate_user_cache
 
 router = APIRouter()
 
@@ -105,6 +121,7 @@ async def create_holding(
     request: Request,
     db: AsyncSession = Depends(deps.async_get_db),
     holding_in: HoldingCreate,
+    background_tasks: BackgroundTasks,
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
@@ -262,6 +279,9 @@ async def create_holding(
         await db.commit()
         await db.refresh(holding)
     add_investment_context(request, holding_id=holding.id)
+    background_tasks.add_task(
+        price_history.sync_new_asset, asset.id, today=portfolio_today()
+    )
     complete_investment_event(request, holding_created=True)
     return holding
 
@@ -331,6 +351,94 @@ async def get_holding(
     return result
 
 
+@router.get("/{holding_id}/history", response_model=HoldingPriceHistory)
+async def get_holding_history(
+    *,
+    request: Request,
+    db: AsyncSession = Depends(deps.async_get_db),
+    holding_id: int = Path(..., ge=1),
+    period: PerformancePeriod = Query(PerformancePeriod.ONE_YEAR),
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    The holding's asset closing prices over a period, ending at its latest
+    price, with the holding's average cost per unit to compare against.
+
+    Closes are split-adjusted, and so is the average cost (it is per unit held
+    now). One point per day for the last year, one per week before that.
+    """
+    add_investment_context(request, holding_id=holding_id)
+    with investment_stage(request, "database_query"):
+        holding = await crud.holding.get_by_id_and_owner(
+            db, holding_id=holding_id, owner_id=current_user.id
+        )
+        if not holding:
+            fail_investment_event(request, reason="holding_not_found")
+            raise HTTPException(status_code=404, detail="Holding not found")
+        asset = await crud.asset.get(db, id=holding.asset_id)
+        add_investment_context(request, asset_id=asset.id, symbol=asset.symbol)
+        has_history = bool(await price_history.first_close_days(db, [asset.id]))
+        start = period_start(period, portfolio_today())
+        closes = (await price_history.closes_by_asset(db, [asset.id], since=start)).get(
+            asset.id, []
+        )
+        latest = await crud.asset_price.get_latest_by_asset(db, asset_id=asset.id)
+
+    if has_history:
+        history = "available"
+    elif asset.market in price_history.HISTORY_MARKETS:
+        history = "pending"
+    else:
+        history = "unsupported"
+
+    points: list[tuple[date, Decimal]] = []
+    if has_history:
+        today = portfolio_today()
+        points = [
+            (day, close)
+            for day, close in closes
+            if (start is None or day >= start) and day < today
+        ]
+        if latest is not None:
+            points.append((today, latest.price))
+        points = price_history.thin_closes(points)
+
+    avg_cost = None
+    converted = holding.cost_currency != asset.currency
+    if holding.quantity > 0:
+        avg_cost = holding.avg_cost_basis
+        if converted:
+            with investment_stage(request, "fx_lookup"):
+                rate = await _trusted_usd_mxn_rate()
+            avg_cost = ledger.convert_amount(
+                avg_cost,
+                from_currency=holding.cost_currency,
+                to_currency=asset.currency,
+                usd_mxn_rate=rate,
+            )
+
+    change = change_pct = None
+    if len(points) >= 2:
+        first, last = points[0][1], points[-1][1]
+        change = last - first
+        change_pct = change / first * 100
+
+    complete_investment_event(request, result_count=len(points))
+    return HoldingPriceHistory(
+        holding_id=holding.id,
+        period=period,
+        currency=asset.currency,
+        history=history,
+        avg_cost=avg_cost,
+        avg_cost_converted=converted,
+        change=change,
+        change_pct=change_pct,
+        points=[
+            HoldingPricePoint(date=day, price=round(price, 4)) for day, price in points
+        ],
+    )
+
+
 @router.put("/{holding_id}", response_model=Holding)
 async def update_holding(
     *,
@@ -341,11 +449,17 @@ async def update_holding(
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
-    Update a holding (quantity, cost basis, etc.)
+    Update a holding's quantity, average cost or cost currency.
 
-    For recording buy/sell transactions, use the transactions endpoint instead.
+    A quantity or cost edit rewrites the holding's opening position so that its
+    transactions replay to the new position; they stay as recorded, and stored
+    history is rewritten to match. Refused (409) when the transactions alone
+    already hold more than the new quantity. For buys and sells, use the
+    transactions endpoint instead.
     """
     add_investment_context(request, holding_id=holding_id)
+    with investment_stage(request, "fx_lookup"):
+        usd_mxn_rate = await _trusted_usd_mxn_rate()
     owner_id = None if crud.user.is_superuser(current_user) else current_user.id
     if owner_id is None:
         existing_holding = await crud.holding.get(db, id=holding_id)
@@ -366,27 +480,46 @@ async def update_holding(
         asset_id=holding.asset_id,
     )
 
-    if holding_in.quantity is not None or holding_in.avg_cost_basis is not None:
-        # The position follows its transactions; editing it directly would make
-        # them disagree (and a split entered here would read as a loss).
+    if holding_in.quantity is not None and holding_in.quantity <= 0:
         fail_investment_event(
-            request, reason="holding_ledger_backed", stage="validation"
+            request, reason="quantity_not_positive", stage="validation"
         )
         raise HTTPException(
-            status_code=409,
-            detail=(
-                "A holding's quantity and cost come from its transactions. "
-                "Record, edit or delete a transaction instead."
-            ),
+            status_code=422,
+            detail="Quantity must be positive; delete the holding to remove it",
         )
 
     if holding_in.cost_currency is not None:
         holding.cost_currency = holding_in.cost_currency
+    if holding_in.quantity is not None or holding_in.avg_cost_basis is not None:
+        try:
+            await ledger.set_position(
+                db,
+                holding,
+                quantity=(
+                    holding.quantity
+                    if holding_in.quantity is None
+                    else holding_in.quantity
+                ),
+                avg_cost_basis=(
+                    holding.avg_cost_basis
+                    if holding_in.avg_cost_basis is None
+                    else holding_in.avg_cost_basis
+                ),
+                rate=usd_mxn_rate,
+                stage=lambda name: investment_stage(request, name),
+            )
+        except ServiceError as exc:
+            fail_investment_event(
+                request, reason=exc.reason, stage=getattr(exc, "stage", None)
+            )
+            raise
     holding.updated_at = datetime.now(timezone.utc)
     db.add(holding)
     with investment_stage(request, "commit"):
         await db.commit()
         await db.refresh(holding)
+    await invalidate_user_cache(holding.owner_id)
     complete_investment_event(request)
 
     return holding

@@ -71,6 +71,7 @@ _RESULT_FIELDS = {
     "updated_count",
     "failed_count",
     "holdings_count",
+    "estimated_count",
     "assets_count",
     "groups_count",
     "asset_created",

@@ -1,10 +1,13 @@
+import datetime as dt
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, root_validator, validator
 
 from app.models.asset import AssetClass, AssetType, Currency, Market
 from app.schemas.asset import ExternalAssetProvider
+from app.schemas.portfolio import PerformancePeriod
 
 
 # Shared properties
@@ -162,3 +165,26 @@ class HoldingWithAsset(Holding):
 
 class HoldingDeletionResponse(BaseModel):
     message: str
+
+
+class HoldingPricePoint(BaseModel):
+    date: dt.date
+    price: float  # in the asset's currency
+
+
+class HoldingPriceHistory(BaseModel):
+    """An asset's closing prices over a period, with the holding's average cost."""
+
+    holding_id: int
+    period: PerformancePeriod
+    currency: Currency  # the asset's currency
+    # "pending": not synced yet (within the hour); "unsupported": no provider
+    # history for this market (crypto, CETES, manual assets).
+    history: Literal["available", "pending", "unsupported"]
+    # Average cost per unit in the asset's currency; converted at today's rate
+    # when the holding's cost currency differs.
+    avg_cost: float | None
+    avg_cost_converted: bool
+    change: float | None  # last price minus the first in the period
+    change_pct: float | None
+    points: list[HoldingPricePoint]

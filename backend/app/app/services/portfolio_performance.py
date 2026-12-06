@@ -28,12 +28,32 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from itertools import pairwise
 
+from app.schemas.portfolio import PerformancePeriod
+
 ZERO = Decimal("0")
 ONE = Decimal("1")
+
+
+_PERIOD_DAYS = {
+    PerformancePeriod.ONE_WEEK: 7,
+    PerformancePeriod.ONE_MONTH: 30,
+    PerformancePeriod.THREE_MONTHS: 90,
+    PerformancePeriod.SIX_MONTHS: 182,
+    PerformancePeriod.ONE_YEAR: 365,
+}
+
+
+def period_start(period: PerformancePeriod, today: date) -> date | None:
+    """First day of the window; None means no lower bound (ALL)."""
+    if period == PerformancePeriod.ALL:
+        return None
+    if period == PerformancePeriod.YEAR_TO_DATE:
+        return date(today.year, 1, 1)
+    return today - timedelta(days=_PERIOD_DAYS[period])
 
 
 @dataclass(frozen=True)

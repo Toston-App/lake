@@ -161,13 +161,12 @@ async def test_get_update_cross_user_and_delete(
         db_session, owner_id=test_user.id, account_id=account.id, asset_id=asset.id
     )
     assert (await client.get(f"{PREFIX}/{holding.id}")).json()["symbol"] == "MUTH"
-    # The position comes from transactions: editing it directly is refused.
     updated = await client.put(
         f"{PREFIX}/{holding.id}", json={"quantity": 5, "avg_cost_basis": 20}
     )
-    assert updated.status_code == 409
-    await db_session.refresh(holding)
-    assert holding.quantity == Decimal("10")
+    assert updated.status_code == 200
+    assert Decimal(str(updated.json()["quantity"])) == 5
+    assert Decimal(str(updated.json()["total_invested"])) == 100
     assert (
         await client.put(f"{PREFIX}/{holding.id}", json={"current_value_usd": 999})
     ).status_code == 422

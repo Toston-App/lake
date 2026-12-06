@@ -292,6 +292,10 @@ def enable_investments(monkeypatch: pytest.MonkeyPatch) -> None:
         "app.services.investment_ledger.invalidate_user_cache",
         AsyncMock(return_value=True),
     )
+    # Runs after the response with its own session and calls Yahoo.
+    monkeypatch.setattr(
+        "app.services.price_history.sync_new_asset", AsyncMock(return_value=None)
+    )
 
 
 @pytest.fixture

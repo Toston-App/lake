@@ -24,6 +24,7 @@ from .mcp_tool_call import McpToolCall
 from .place import Place
 from .polar_webhook_event import PolarWebhookEvent
 from .portfolio_snapshot import PortfolioSnapshot, PortfolioSnapshotHolding
+from .price_history import AssetDailyClose, UsdMxnDailyRate
 from .recurring_detection import (
     RecurringDetectionUsage,
     RecurringMerchantAlias,

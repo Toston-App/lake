@@ -134,6 +134,9 @@ class PerformanceDataPoint(BaseModel):
     invested: float
     gain_loss: float
     gain_loss_pct: float
+    # Valued from price history before the portfolio's first stored snapshot;
+    # drawn on the chart but not counted in the period's returns.
+    estimated: bool = False
 
 
 class PortfolioPerformance(BaseModel):

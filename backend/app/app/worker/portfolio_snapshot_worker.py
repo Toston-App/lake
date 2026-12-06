@@ -9,6 +9,7 @@ import os
 from app import crud
 from app.core.config import settings
 from app.db.session import async_session
+from app.services import price_history
 from app.services.currency_converter import CurrencyConverter, CurrencyRateUnavailable
 from app.services.portfolio_snapshot import (
     held_active_asset_ids,
@@ -45,12 +46,38 @@ async def refresh_held_prices() -> None:
                 logger.debug("Asset %s cannot be auto-priced", asset_id)
 
 
+async def sync_price_history() -> None:
+    """Store missing daily closes of held assets, for estimated history."""
+    today = portfolio_today()
+    async with async_session() as db:
+        asset_ids = await held_active_asset_ids(db)
+
+    for asset_id in asset_ids:
+        async with async_session() as db:
+            asset = await crud.asset.get(db, id=asset_id)
+            if asset is None:
+                continue
+            try:
+                await price_history.sync_asset(db, asset, today=today)
+                await db.commit()
+            except Exception:
+                logger.exception("Price history sync failed for asset %s", asset_id)
+
+    async with async_session() as db:
+        try:
+            await price_history.sync_usd_mxn(db, today=today)
+            await db.commit()
+        except Exception:
+            logger.exception("USD/MXN history sync failed")
+
+
 async def tick() -> None:
     if not settings.INVESTMENTS_ENABLED:
         logger.debug("Investments disabled; skipping portfolio snapshots")
         return
 
     await refresh_held_prices()
+    await sync_price_history()
 
     try:
         rate = await CurrencyConverter.get_usd_to_mxn_rate()

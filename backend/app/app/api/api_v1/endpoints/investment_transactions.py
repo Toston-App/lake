@@ -5,7 +5,16 @@ Investment transaction endpoints for the Investment Dashboard.
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import crud, models
@@ -22,7 +31,9 @@ from app.schemas.investment_transaction import (
 )
 from app.services import investment_ledger as ledger
 from app.services import investments as investment_service
+from app.services import price_history
 from app.services.errors import ServiceError
+from app.services.portfolio_snapshot import portfolio_today
 from app.utilities.investment_telemetry import (
     add_investment_context,
     complete_investment_event,
@@ -161,6 +172,7 @@ async def create_transaction_with_asset(
     idempotency_key: str = Header(
         ..., alias="Idempotency-Key", min_length=1, max_length=128
     ),
+    background_tasks: BackgroundTasks,
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
@@ -204,6 +216,10 @@ async def create_transaction_with_asset(
         holding_id=result.holding_id,
         transaction_id=result.transaction.id,
     )
+    if result.holding_created:
+        background_tasks.add_task(
+            price_history.sync_new_asset, result.asset_id, today=portfolio_today()
+        )
     complete_investment_event(
         request,
         asset_created=result.asset_created,
