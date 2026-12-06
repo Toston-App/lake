@@ -435,8 +435,10 @@ async def test_get_list_filter_priority_and_delete(
     response = await client.get(f"{PREFIX}/{buy.id}")
     assert response.status_code == 200
     assert response.json()["symbol"] == asset.symbol
+    assert response.json()["market"] == asset.market.value
     listed = await client.get(f"{PREFIX}?holding_id={holding.id}&transaction_type=sell")
     assert [item["id"] for item in listed.json()] == [buy.id]
+    assert listed.json()[0]["market"] == asset.market.value
     assert (await client.delete(f"{PREFIX}/{buy.id}")).status_code == 200
     assert (await client.get(f"{PREFIX}/{buy.id}")).status_code == 404
     assert (await client.delete(f"{PREFIX}/999999")).status_code == 404

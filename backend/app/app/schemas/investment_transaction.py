@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, root_validator, validator
 
-from app.models.asset import Currency
+from app.models.asset import Currency, Market
 from app.models.investment_transaction import TransactionType
 from app.schemas.asset import ExternalAssetProvider
 
@@ -194,6 +194,7 @@ class InvestmentTransactionInDB(InvestmentTransactionInDBBase):
 class InvestmentTransactionWithAsset(InvestmentTransaction):
     symbol: str | None = None
     asset_name: str | None = None
+    market: Market | None = None
 
 
 class InvestmentTransactionDeletionResponse(BaseModel):

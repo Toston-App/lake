@@ -287,6 +287,7 @@ async def get_transaction(
         executed_at=transaction.executed_at,
         symbol=asset.symbol if asset else None,
         asset_name=asset.name if asset else None,
+        market=asset.market if asset else None,
     )
 
 

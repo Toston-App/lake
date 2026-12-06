@@ -224,4 +224,5 @@ def transaction_with_asset(tx: Any) -> InvestmentTransactionWithAsset:
         executed_at=tx.executed_at,
         symbol=asset.symbol if asset else None,
         asset_name=asset.name if asset else None,
+        market=asset.market if asset else None,
     )
