@@ -10,6 +10,7 @@ asset or holding is not exposed: it needs the app's asset search.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -28,14 +29,24 @@ from app.schemas.investment_transaction import (
     InvestmentTransactionCreate,
     TransactionWithAssetCreate,
 )
-from app.services import asset_search
+from app.services import asset_search, price_history
 from app.services import investment_ledger as ledger
 from app.services import investments as investment_service
 from app.services.errors import NotFoundError
 from app.services.investment_rate_limiter import enforce_investment_rate_limit
+from app.services.portfolio_snapshot import portfolio_today
 
 ENTITY_TYPE = "investment_transaction"
 logger = logging.getLogger(__name__)
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _schedule_history_sync(asset_id: int) -> None:
+    task = asyncio.create_task(
+        price_history.sync_new_asset(asset_id, today=portfolio_today())
+    )
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 async def _summary(
@@ -154,6 +165,8 @@ async def _record(
         ),
         idempotency_key=idempotency_key,
     )
+    if result.holding_created:
+        _schedule_history_sync(result.asset_id)
     return ok(
         {
             "transaction": result.transaction,

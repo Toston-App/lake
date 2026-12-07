@@ -54,6 +54,7 @@ class CRUDInvestmentTransaction(
         owner_id: int,
         idempotency_key: str,
         request_fingerprint: str,
+        is_opening: bool = False,
         commit: bool = True,
     ) -> InvestmentTransaction:
         """Create a new investment transaction."""
@@ -79,6 +80,7 @@ class CRUDInvestmentTransaction(
             owner_id=owner_id,
             idempotency_key=idempotency_key,
             request_fingerprint=request_fingerprint,
+            is_opening=is_opening,
         )
         db.add(db_obj)
         if commit:
@@ -101,7 +103,8 @@ class CRUDInvestmentTransaction(
             self._with_asset(select(self.model))
             .filter(InvestmentTransaction.owner_id == owner_id)
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
@@ -125,7 +128,8 @@ class CRUDInvestmentTransaction(
                 InvestmentTransaction.owner_id == owner_id,
             )
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
@@ -149,7 +153,8 @@ class CRUDInvestmentTransaction(
                 InvestmentTransaction.owner_id == owner_id,
             )
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
@@ -173,7 +178,8 @@ class CRUDInvestmentTransaction(
                 InvestmentTransaction.transaction_type == transaction_type,
             )
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
@@ -199,7 +205,8 @@ class CRUDInvestmentTransaction(
                 InvestmentTransaction.executed_at <= end_date,
             )
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)

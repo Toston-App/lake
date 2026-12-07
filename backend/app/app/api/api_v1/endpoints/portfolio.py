@@ -32,7 +32,7 @@ from app.schemas.portfolio import (
     TopHoldingsResponse,
 )
 from app.services import investments as investment_service
-from app.services.estimated_history import estimated_points
+from app.services.estimated_history import estimated_history
 from app.services.portfolio_performance import (
     SplitEvent,
     Valuation,
@@ -678,7 +678,7 @@ async def get_portfolio_performance(
 
     # Days before the first valuation are drawn from price history.
     with investment_stage(request, "estimated_history"):
-        estimates = await estimated_points(
+        estimate = await estimated_history(
             db,
             holdings=holdings,
             currency=currency,
@@ -687,13 +687,13 @@ async def get_portfolio_performance(
             cutoff=valuations[0].captured_at,
         )
     data_points = [
-        _data_point(e.day, e.value, e.invested, estimated=True) for e in estimates
+        _data_point(e.day, e.value, e.invested, estimated=True) for e in estimate.points
     ] + [_data_point(v.day, v.value, v.invested) for v in valuations]
 
     complete_investment_event(
         request,
         result_count=len(valuations),
-        estimated_count=len(estimates),
+        estimated_count=len(estimate.points),
         holdings_count=len(holdings),
     )
     first, last = valuations[0], valuations[-1]
@@ -708,5 +708,6 @@ async def get_portfolio_performance(
         absolute_return=round(result.absolute_return, 2),
         percentage_return=round(result.percentage_return, 2),
         money_weighted_return=round(result.money_weighted_return, 2),
+        estimated_excluded_holdings=estimate.excluded_holdings,
         data_points=data_points,
     )

@@ -110,6 +110,33 @@ def cash_balance_currency(current_user: models.User) -> Currency:
     return currency
 
 
+async def _apply_cash_delta(
+    db: AsyncSession,
+    *,
+    owner_id: int,
+    account_id: int,
+    delta: Decimal,
+) -> None:
+    """Apply a cash balance delta to the account and user (locks Account → User)."""
+    account = await crud.account.get_for_update_by_id(
+        db, owner_id=owner_id, id=account_id
+    )
+    user = await crud.user.get_for_update(db, user_id=owner_id)
+    if account is None or user is None:
+        raise LedgerError(404, "Account or user not found", "account_not_found")
+
+    account_balance = Decimal(str(account.current_balance or 0)) + delta
+    user_balance = Decimal(str(user.balance_total or 0)) + delta
+    if not account_balance.is_finite() or not user_balance.is_finite():
+        raise LedgerError(422, "Cash balance would be invalid", "invalid_balance")
+
+    account.current_balance = float(account_balance)
+    user.balance_total = float(user_balance)
+    db.add(account)
+    db.add(user)
+    await db.flush()
+
+
 async def update_cash_balance_from_transaction(
     db: AsyncSession,
     *,
@@ -129,24 +156,7 @@ async def update_cash_balance_from_transaction(
     )
     if reverse:
         delta = -delta
-
-    account = await crud.account.get_for_update_by_id(
-        db, owner_id=owner_id, id=account_id
-    )
-    user = await crud.user.get_for_update(db, user_id=owner_id)
-    if account is None or user is None:
-        raise LedgerError(404, "Account or user not found", "account_not_found")
-
-    account_balance = Decimal(str(account.current_balance or 0)) + delta
-    user_balance = Decimal(str(user.balance_total or 0)) + delta
-    if not account_balance.is_finite() or not user_balance.is_finite():
-        raise LedgerError(422, "Cash balance would be invalid", "invalid_balance")
-
-    account.current_balance = float(account_balance)
-    user.balance_total = float(user_balance)
-    db.add(account)
-    db.add(user)
-    await db.flush()
+    await _apply_cash_delta(db, owner_id=owner_id, account_id=account_id, delta=delta)
 
 
 async def recover_idempotent_transaction(
@@ -229,6 +239,7 @@ class LedgerEntry:
     exchange_rate_to_mxn: Decimal | None
     executed_at: datetime
     created_at: datetime | None
+    is_opening: bool = False
 
 
 def ledger_entries(
@@ -247,6 +258,7 @@ def ledger_entries(
             exchange_rate_to_mxn=t.exchange_rate_to_mxn,
             executed_at=t.executed_at,
             created_at=t.created_at,
+            is_opening=bool(t.is_opening),
         )
         for t in transactions
     ]
@@ -254,6 +266,11 @@ def ledger_entries(
 
 # Replay works on ORM rows and frozen entries alike.
 LedgerRow = models.InvestmentTransaction | LedgerEntry
+
+
+def is_opening_transaction(transaction: LedgerRow) -> bool:
+    """Whether `transaction` is a server-owned synthetic opening position."""
+    return bool(getattr(transaction, "is_opening", False))
 
 
 def transaction_rate(transaction: LedgerRow) -> Decimal | None:
@@ -540,6 +557,7 @@ async def _record_opening(
         owner_id=holding.owner_id,
         idempotency_key=f"opening:{holding.id}:{uuid.uuid4().hex}",
         request_fingerprint=OPENING_NOTE,
+        is_opening=True,
         commit=False,
     )
 
@@ -551,42 +569,58 @@ async def set_position(
     quantity: Decimal,
     avg_cost_basis: Decimal,
     rate: Decimal,
+    cost_currency: Currency | None = None,
     stage: Stage = _no_stage,
 ) -> None:
     """Edit a locked holding's position by rewriting its opening position.
 
     Its other transactions stay as recorded. The opening becomes the position,
     held before them, that makes the ledger replay to `quantity` units at
-    `avg_cost_basis` each; it is removed when they reach that alone. Refused
-    when no opening can, because they already hold more than `quantity`.
-    Does not commit.
+    `avg_cost_basis` each (in `cost_currency` or the holding's current
+    currency); it is removed when they reach that alone. Refused when no
+    opening can, because they already hold more than `quantity` or leave
+    unaccounted cost without any opening units. Does not commit.
     """
+    previous_cost_currency = holding.cost_currency
+    previous_avg_cost = holding.avg_cost_basis
+    new_cost_currency = cost_currency or holding.cost_currency
+
     with stage("ledger_replay"):
         transactions = await ensure_ledger_backed(
             db, holding, await holding_transactions(db, holding), rate=rate
         )
     before = ledger_entries(transactions)
-    openings = [t for t in transactions if t.notes == OPENING_NOTE]
-    others = [t for t in transactions if t.notes != OPENING_NOTE]
+    openings = [t for t in transactions if is_opening_transaction(t)]
+    others = [t for t in transactions if not is_opening_transaction(t)]
 
     opening = opening_position(
         others,
         current=(quantity, quantity * avg_cost_basis),
-        cost_currency=holding.cost_currency,
+        cost_currency=new_cost_currency,
         fallback_rate=rate,
     )
     if opening is None:
         raise LedgerError(
             409,
             "This holding's transactions already add up to more than that "
-            "quantity. Edit or delete a transaction instead.",
+            "quantity or cost. Edit or delete a transaction instead.",
             "position_below_transactions",
             stage="validation",
         )
+    if opening[0] <= POSITION_TOLERANCE and opening[1] > POSITION_TOLERANCE:
+        raise LedgerError(
+            409,
+            "This holding's transactions already account for its quantity, "
+            "so its average cost can't be adjusted via the opening position. "
+            "Edit a transaction instead.",
+            "cost_mismatch_without_opening",
+            stage="validation",
+        )
 
+    holding.cost_currency = new_cost_currency
     after = list(others)
     with stage("database_write"):
-        if opening[0] <= 0:
+        if opening[0] <= POSITION_TOLERANCE:
             for old in openings:
                 await db.delete(old)
         elif openings:
@@ -630,6 +664,9 @@ async def set_position(
             before=before,
             after=ledger_entries(after),
             fallback_rate=rate,
+            previous_avg_cost_basis=previous_avg_cost,
+            old_cost_currency=previous_cost_currency,
+            every_day=previous_cost_currency != new_cost_currency,
         )
 
 
@@ -770,9 +807,6 @@ async def record_transaction(
         raise LedgerError(403, "Not enough permissions", "holding_access_denied")
     on_asset(holding.asset)
 
-    with stage("transaction_validation"):
-        await validate_transaction_against_holding(holding, transaction_in)
-
     # Currency and exchange rates are server-owned financial fields.
     transaction_in = transaction_in.copy(
         update=_server_fx_fields(holding.asset.currency, rate)
@@ -821,9 +855,35 @@ async def _write_and_apply(
     Returns the transaction and whether it was a concurrent duplicate that
     was recovered instead of written (then nothing else was applied).
     """
+    previous_avg_cost = holding.avg_cost_basis
     with stage("ledger_replay"):
         existing_transactions = await ensure_ledger_backed(
             db, holding, await holding_transactions(db, holding), rate=rate
+        )
+    with stage("transaction_validation"):
+        candidate = LedgerEntry(
+            id=None,
+            transaction_type=transaction_in.transaction_type,
+            quantity=transaction_in.quantity,
+            price_per_unit=transaction_in.price_per_unit,
+            total_amount=_total_amount(
+                transaction_in.transaction_type,
+                transaction_in.quantity,
+                transaction_in.price_per_unit,
+                transaction_in.fees,
+            ),
+            fees=transaction_in.fees,
+            currency=transaction_in.currency,
+            exchange_rate_to_usd=transaction_in.exchange_rate_to_usd,
+            exchange_rate_to_mxn=transaction_in.exchange_rate_to_mxn,
+            executed_at=transaction_in.executed_at,
+            created_at=None,
+            is_opening=False,
+        )
+        replay_position(
+            [*existing_transactions, candidate],
+            cost_currency=holding.cost_currency,
+            fallback_rate=rate,
         )
     try:
         with stage("ledger_write"):
@@ -854,6 +914,7 @@ async def _write_and_apply(
             before=ledger_entries(existing_transactions),
             after=ledger_entries(after),
             fallback_rate=rate,
+            previous_avg_cost_basis=previous_avg_cost,
         )
     if balance_currency is not None:
         with stage("cash_balance_update"):
@@ -1098,8 +1159,6 @@ async def record_transaction_with_asset(
         notes=transaction_in.notes,
         **_server_fx_fields(asset.currency, rate),
     )
-    with stage("transaction_validation"):
-        await validate_transaction_against_holding(holding, tx_in)
 
     transaction, recovered = await _write_and_apply(
         db,
@@ -1186,20 +1245,29 @@ async def update_transaction(
     """Edit a transaction and rebuild its holding from the corrected ledger.
 
     The type, holding, account, currency and exchange rates stay as recorded.
-    Cash moved by the old version is given back and the new version applied.
+    Cash moved by the old version is given back and the new version applied in
+    a single net adjustment after snapshot locks are acquired (preserving the
+    Holding → PortfolioSnapshot → Account → User lock order).
     """
     with stage("fx_lookup"):
         rate = await usd_mxn_rate()
     with stage("row_lock"):
         transaction, holding = await _locked_transaction(db, user, transaction_id)
+    previous_avg_cost = holding.avg_cost_basis
     with stage("ledger_replay"):
         transactions = await ensure_ledger_backed(
             db, holding, await holding_transactions(db, holding), rate=rate
         )
 
     before = ledger_entries(transactions)
-    with stage("cash_balance_update"):
-        await _reverse_cash(db, user, transaction, reverse=True)
+    tx_rate = transaction_rate(transaction) or rate
+    balance_currency: Currency | None = None
+    old_delta = Decimal("0")
+    if transaction.affects_cash_balance:
+        balance_currency = cash_balance_currency(user)
+        old_delta = _cash_delta(
+            transaction, balance_currency=balance_currency, usd_mxn_rate=tx_rate
+        )
 
     data = changes.dict(exclude_unset=True)
     for field in ("quantity", "price_per_unit", "fees", "executed_at", "notes"):
@@ -1217,7 +1285,7 @@ async def update_transaction(
                 "Cash balance can only be updated for buy or sell transactions",
                 "cash_balance_type",
             )
-        cash_balance_currency(user)  # refuse before writing if it can't apply
+        balance_currency = balance_currency or cash_balance_currency(user)
     transaction.total_amount = _total_amount(
         transaction.transaction_type,
         transaction.quantity,
@@ -1233,6 +1301,15 @@ async def update_transaction(
     transaction.updated_at = datetime.now(timezone.utc)
     db.add(transaction)
 
+    new_delta = (
+        _cash_delta(
+            transaction, balance_currency=balance_currency, usd_mxn_rate=tx_rate
+        )
+        if transaction.affects_cash_balance and balance_currency is not None
+        else Decimal("0")
+    )
+    net_delta = new_delta - old_delta
+
     with stage("holding_update"):
         await rebuild_holding(db, holding, transactions, rate=rate)
     with stage("history_update"):
@@ -1242,9 +1319,16 @@ async def update_transaction(
             before=before,
             after=ledger_entries(transactions),
             fallback_rate=rate,
+            previous_avg_cost_basis=previous_avg_cost,
         )
-    with stage("cash_balance_update"):
-        await _reverse_cash(db, user, transaction, reverse=False)
+    if net_delta != 0:
+        with stage("cash_balance_update"):
+            await _apply_cash_delta(
+                db,
+                owner_id=user.id,
+                account_id=transaction.account_id,
+                delta=net_delta,
+            )
     with stage("commit"):
         await db.commit()
         await db.refresh(transaction)
@@ -1268,6 +1352,7 @@ async def delete_transaction(
         rate = await usd_mxn_rate()
     with stage("row_lock"):
         transaction, holding = await _locked_transaction(db, user, transaction_id)
+    previous_avg_cost = holding.avg_cost_basis
     with stage("ledger_replay"):
         transactions = await ensure_ledger_backed(
             db, holding, await holding_transactions(db, holding), rate=rate
@@ -1283,6 +1368,7 @@ async def delete_transaction(
             before=ledger_entries(transactions),
             after=ledger_entries(remaining),
             fallback_rate=rate,
+            previous_avg_cost_basis=previous_avg_cost,
         )
     with stage("cash_balance_update"):
         await _reverse_cash(db, user, transaction, reverse=True)
@@ -1301,7 +1387,9 @@ async def delete_holding_ledger(
     and remove the holding from every stored snapshot.
 
     Returns how many were deleted. Does not delete the holding or commit.
+    Callers are responsible for cache invalidation after commit.
     """
+    previous_avg_cost = holding.avg_cost_basis
     transactions = await holding_transactions(db, holding)
     try:
         backed = await ensure_ledger_backed(db, holding, transactions, rate=rate)
@@ -1314,6 +1402,7 @@ async def delete_holding_ledger(
         before=ledger_entries(backed),
         after=[],
         fallback_rate=rate,
+        previous_avg_cost_basis=previous_avg_cost,
         every_day=True,
     )
     transactions = backed
@@ -1324,6 +1413,4 @@ async def delete_holding_ledger(
             await _reverse_cash(db, owner, transaction, reverse=True)
         await db.delete(transaction)
     await db.flush()
-    if owner is not None:
-        await invalidate_user_cache(owner.id)
     return len(transactions)

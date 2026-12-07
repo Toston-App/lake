@@ -89,6 +89,7 @@ async def test_edit_buy_rebuilds_holding(
 
     assert response.status_code == 200, response.text
     assert Decimal(response.json()["total_amount"]) == Decimal("600")
+    assert response.json()["is_opening"] is False
     holding = await _holding(db_session, first["holding_id"])
     assert holding.quantity == Decimal("15")
     assert holding.total_invested == Decimal("2600")
@@ -149,6 +150,37 @@ async def test_backdated_sell_before_any_buy_is_refused(
         },
     )
     assert response.status_code == 400
+
+
+async def test_backdated_sell_before_reverse_split_succeeds(
+    client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
+):
+    # Buy 10 shares 10d ago, then 1:2 reverse split 5d ago (now holding 5 shares).
+    # A backdated sell of 6 shares 7d ago was valid then (10 held), leaving
+    # (10 - 6) * 0.5 = 2 shares today.
+    account, asset = await _empty_position(db_session, test_user, "REVSPLT")
+    buy = await _record(client, account, asset, "buy", quantity="10", days_ago=10)
+    await _record(
+        client, account, asset, "split", quantity="0.5", price="0", days_ago=5
+    )
+    assert (await _holding(db_session, buy["holding_id"])).quantity == Decimal("5")
+
+    response = await client.post(
+        TX,
+        headers={"Idempotency-Key": "pre-reverse-split-sell"},
+        json={
+            "account_id": account.id,
+            "holding_id": buy["holding_id"],
+            "transaction_type": "sell",
+            "quantity": "6",
+            "price_per_unit": "100",
+            "executed_at": _when(7),
+        },
+    )
+    assert response.status_code == 200, response.text
+    holding = await _holding(db_session, buy["holding_id"])
+    assert holding.quantity == Decimal("2")
+    assert holding.total_invested == Decimal("400")
 
 
 async def test_edit_and_delete_give_back_cash(
@@ -241,6 +273,7 @@ async def test_new_holding_records_an_opening_transaction(
     listed = (await client.get(f"{TX}?holding_id={created.json()['id']}")).json()
     assert len(listed) == 1
     assert listed[0]["transaction_type"] == "transfer_in"
+    assert listed[0]["is_opening"] is True
     assert Decimal(listed[0]["quantity"]) == Decimal("8")
     assert Decimal(listed[0]["price_per_unit"]) == Decimal("25")
     assert listed[0]["notes"] == "Opening position"
@@ -276,6 +309,7 @@ async def test_legacy_holding_gets_an_opening_before_it_changes(
         )
     ).scalar_one()
     assert opening.transaction_type == TransactionType.TRANSFER_IN
+    assert opening.is_opening is True
     assert opening.quantity == Decimal("9")
     assert opening.executed_at < buy.executed_at
 

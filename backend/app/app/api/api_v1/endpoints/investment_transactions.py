@@ -281,6 +281,7 @@ async def get_transaction(
         total_amount=transaction.total_amount,
         fees=transaction.fees,
         affects_cash_balance=transaction.affects_cash_balance,
+        is_opening=bool(transaction.is_opening),
         exchange_rate_to_usd=transaction.exchange_rate_to_usd,
         exchange_rate_to_mxn=transaction.exchange_rate_to_mxn,
         notes=transaction.notes,

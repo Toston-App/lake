@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import date
 
 from app import crud
 from app.core.config import settings
@@ -20,6 +21,10 @@ from app.services.price_fetcher import PriceFetcher
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("portfolio_snapshot_worker")
+
+# Per-day cooldown for successful history syncs so weekday market holidays
+# don't trigger repeated hourly fetches from Yahoo Finance.
+_last_history_sync_day: dict[int | str, date] = {}
 
 
 async def refresh_held_prices() -> None:
@@ -49,10 +54,17 @@ async def refresh_held_prices() -> None:
 async def sync_price_history() -> None:
     """Store missing daily closes of held assets, for estimated history."""
     today = portfolio_today()
+    for key in [
+        k for k, synced_day in _last_history_sync_day.items() if synced_day != today
+    ]:
+        del _last_history_sync_day[key]
+
     async with async_session() as db:
         asset_ids = await held_active_asset_ids(db)
 
     for asset_id in asset_ids:
+        if _last_history_sync_day.get(asset_id) == today:
+            continue
         async with async_session() as db:
             asset = await crud.asset.get(db, id=asset_id)
             if asset is None:
@@ -60,15 +72,18 @@ async def sync_price_history() -> None:
             try:
                 await price_history.sync_asset(db, asset, today=today)
                 await db.commit()
+                _last_history_sync_day[asset_id] = today
             except Exception:
                 logger.exception("Price history sync failed for asset %s", asset_id)
 
-    async with async_session() as db:
-        try:
-            await price_history.sync_usd_mxn(db, today=today)
-            await db.commit()
-        except Exception:
-            logger.exception("USD/MXN history sync failed")
+    if _last_history_sync_day.get("usd_mxn") != today:
+        async with async_session() as db:
+            try:
+                await price_history.sync_usd_mxn(db, today=today)
+                await db.commit()
+                _last_history_sync_day["usd_mxn"] = today
+            except Exception:
+                logger.exception("USD/MXN history sync failed")
 
 
 async def tick() -> None:

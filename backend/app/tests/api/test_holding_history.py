@@ -141,6 +141,22 @@ async def test_other_users_holding_is_not_found(
     assert response.status_code == 404
 
 
+async def test_superuser_can_read_other_users_holding_history(
+    superuser_client: AsyncClient,
+    db_session: AsyncSession,
+    test_user,
+    enable_investments,
+):
+    asset, holding = await _holding(db_session, test_user, symbol="HISTSU")
+    await _closes(db_session, asset, {3: "100.12345", 1: "110.56789"})
+
+    data = await _history(superuser_client, holding.id, period="1W")
+    assert data["holding_id"] == holding.id
+    assert data["history"] == "available"
+    assert data["change"] == pytest.approx(10.4444)
+    assert data["change_pct"] == pytest.approx(10.43)
+
+
 def test_thin_closes_keeps_the_last_close_of_each_older_week():
     last = date(2026, 12, 4)  # a Friday
     closes = [(last - timedelta(days=n), Decimal(n)) for n in range(400, -1, -1)]

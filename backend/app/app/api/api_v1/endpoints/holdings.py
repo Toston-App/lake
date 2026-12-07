@@ -275,6 +275,21 @@ async def create_holding(
     # The position is ledger-backed from the start: an opening transfer in.
     with investment_stage(request, "ledger_write"):
         await ledger.ensure_ledger_backed(db, holding, [], rate=usd_mxn_rate)
+    # Value against the latest cached price when available so the new holding
+    # immediately reflects market value rather than cost basis.
+    latest_price = await crud.asset_price.get_latest_by_asset(db, asset_id=asset.id)
+    if latest_price is not None:
+        await crud.holding.update_holding_value(
+            db,
+            holding=holding,
+            current_price=latest_price.price,
+            price_usd=latest_price.price_usd,
+            price_mxn=latest_price.price_mxn,
+            commit=False,
+        )
+        await crud.account.recalculate_total_investments(
+            db, account_id=holding.account_id, commit=False
+        )
     with investment_stage(request, "commit"):
         await db.commit()
         await db.refresh(holding)
@@ -369,9 +384,12 @@ async def get_holding_history(
     """
     add_investment_context(request, holding_id=holding_id)
     with investment_stage(request, "database_query"):
-        holding = await crud.holding.get_by_id_and_owner(
-            db, holding_id=holding_id, owner_id=current_user.id
-        )
+        if crud.user.is_superuser(current_user):
+            holding = await crud.holding.get(db, id=holding_id)
+        else:
+            holding = await crud.holding.get_by_id_and_owner(
+                db, holding_id=holding_id, owner_id=current_user.id
+            )
         if not holding:
             fail_investment_event(request, reason="holding_not_found")
             raise HTTPException(status_code=404, detail="Holding not found")
@@ -421,7 +439,7 @@ async def get_holding_history(
     if len(points) >= 2:
         first, last = points[0][1], points[-1][1]
         change = last - first
-        change_pct = change / first * 100
+        change_pct = change / first * 100 if first > 0 else Decimal("0")
 
     complete_investment_event(request, result_count=len(points))
     return HoldingPriceHistory(
@@ -429,10 +447,10 @@ async def get_holding_history(
         period=period,
         currency=asset.currency,
         history=history,
-        avg_cost=avg_cost,
+        avg_cost=round(avg_cost, 4) if avg_cost is not None else None,
         avg_cost_converted=converted,
-        change=change,
-        change_pct=change_pct,
+        change=round(change, 4) if change is not None else None,
+        change_pct=round(change_pct, 2) if change_pct is not None else None,
         points=[
             HoldingPricePoint(date=day, price=round(price, 4)) for day, price in points
         ],
@@ -451,10 +469,11 @@ async def update_holding(
     """
     Update a holding's quantity, average cost or cost currency.
 
-    A quantity or cost edit rewrites the holding's opening position so that its
-    transactions replay to the new position; they stay as recorded, and stored
-    history is rewritten to match. Refused (409) when the transactions alone
-    already hold more than the new quantity. For buys and sells, use the
+    A quantity, cost or cost-currency edit rewrites the holding's opening
+    position so that its transactions replay to the new position; they stay as
+    recorded, and stored history is rewritten to match. Refused (409) when the
+    transactions alone already hold more than the new quantity or leave
+    unaccounted cost without an opening position. For buys and sells, use the
     transactions endpoint instead.
     """
     add_investment_context(request, holding_id=holding_id)
@@ -489,23 +508,33 @@ async def update_holding(
             detail="Quantity must be positive; delete the holding to remove it",
         )
 
-    if holding_in.cost_currency is not None:
-        holding.cost_currency = holding_in.cost_currency
-    if holding_in.quantity is not None or holding_in.avg_cost_basis is not None:
+    if (
+        holding_in.quantity is not None
+        or holding_in.avg_cost_basis is not None
+        or holding_in.cost_currency is not None
+    ):
+        target_cost_currency = holding_in.cost_currency or holding.cost_currency
+        target_quantity = (
+            holding.quantity if holding_in.quantity is None else holding_in.quantity
+        )
+        if holding_in.avg_cost_basis is not None:
+            target_avg_cost = holding_in.avg_cost_basis
+        elif target_cost_currency != holding.cost_currency:
+            target_avg_cost = ledger.convert_amount(
+                holding.avg_cost_basis,
+                from_currency=holding.cost_currency,
+                to_currency=target_cost_currency,
+                usd_mxn_rate=usd_mxn_rate,
+            )
+        else:
+            target_avg_cost = holding.avg_cost_basis
         try:
             await ledger.set_position(
                 db,
                 holding,
-                quantity=(
-                    holding.quantity
-                    if holding_in.quantity is None
-                    else holding_in.quantity
-                ),
-                avg_cost_basis=(
-                    holding.avg_cost_basis
-                    if holding_in.avg_cost_basis is None
-                    else holding_in.avg_cost_basis
-                ),
+                quantity=target_quantity,
+                avg_cost_basis=target_avg_cost,
+                cost_currency=target_cost_currency,
                 rate=usd_mxn_rate,
                 stage=lambda name: investment_stage(request, name),
             )
@@ -559,6 +588,7 @@ async def delete_holding(
 
     asset = await crud.asset.get(db, id=holding.asset_id)
     account_id = holding.account_id
+    holding_owner_id = holding.owner_id
 
     add_investment_context(
         request,
@@ -578,6 +608,7 @@ async def delete_holding(
         )
     with investment_stage(request, "commit"):
         await db.commit()
+    await invalidate_user_cache(holding_owner_id)
 
     complete_investment_event(request, result_count=deleted_transactions)
 

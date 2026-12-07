@@ -1,7 +1,8 @@
 """Daily closing prices of held assets and the USD/MXN rate.
 
 The first sync of an asset stores its whole history; later syncs refetch the
-last week, so a close recorded mid-session is replaced by the final one. Only
+last week, so a close updated after settlement is replaced by the final one,
+and a stock split that rescales earlier closes triggers a full resync. Only
 assets Yahoo prices (BMV, NYSE, NASDAQ) have history.
 """
 
@@ -26,6 +27,8 @@ logger = logging.getLogger(__name__)
 HISTORY_MARKETS = frozenset({Market.BMV, Market.NYSE, Market.NASDAQ})
 USD_MXN_TICKER = "MXN=X"
 REFETCH_WINDOW = timedelta(days=7)
+# Relative change on an already-settled prior close that signals a stock split.
+_SPLIT_CHANGE_THRESHOLD = Decimal("0.01")
 # Rows per INSERT: asyncpg allows at most 32767 parameters per query, and a
 # full history can run past 16,000 days (KO since 1962).
 WRITE_BATCH = 5000
@@ -35,11 +38,21 @@ FILL_LOOKBACK = timedelta(days=7)
 DAILY_SPAN = timedelta(days=365)
 
 
+def _previous_weekday(today: date) -> date:
+    """The most recent weekday (Mon-Fri) strictly before `today`."""
+    weekday = today.weekday()
+    if weekday == 0:  # Monday -> Friday
+        return today - timedelta(days=3)
+    if weekday == 6:  # Sunday -> Friday
+        return today - timedelta(days=2)
+    return today - timedelta(days=1)
+
+
 def _fetch_start(last_day: date | None, today: date) -> date | None:
     """None means fetch everything; today means nothing to fetch."""
     if last_day is None:
         return None
-    if last_day >= today - timedelta(days=1):
+    if last_day >= _previous_weekday(today):
         return today
     return last_day - REFETCH_WINDOW
 
@@ -48,8 +61,33 @@ def _batches(rows: list[tuple[date, Decimal]]) -> list[list[tuple[date, Decimal]
     return [rows[i : i + WRITE_BATCH] for i in range(0, len(rows), WRITE_BATCH)]
 
 
+async def _detect_retroactive_rescaling(
+    db: AsyncSession,
+    asset_id: int,
+    last_day: date,
+    refetched: list[tuple[date, Decimal]],
+) -> bool:
+    """True when Yahoo retroactively rescaled an already-settled prior close
+    (e.g. after a stock split), meaning older closes before the refetch window
+    must be resynced too."""
+    prior = {day: close for day, close in refetched if day < last_day}
+    if not prior:
+        return False
+    rows = await db.execute(
+        select(AssetDailyClose.day, AssetDailyClose.close).where(
+            AssetDailyClose.asset_id == asset_id,
+            AssetDailyClose.day.in_(prior.keys()),
+        )
+    )
+    for day, stored in rows.all():
+        updated = prior[day]
+        if stored > 0 and abs(updated - stored) / stored > _SPLIT_CHANGE_THRESHOLD:
+            return True
+    return False
+
+
 async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> int:
-    """Store the asset's missing closes. Returns how many rows were written."""
+    """Store the asset's missing settled closes. Returns how many rows were written."""
     if asset.market not in HISTORY_MARKETS:
         return 0
     last_day = (
@@ -63,10 +101,31 @@ async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> int:
     if start == today:
         return 0
 
-    closes = await YahooFinanceService.get_daily_closes(
-        YahooFinanceService.get_yahoo_ticker(asset.symbol, asset.market),
-        start=start,
-    )
+    ticker = YahooFinanceService.get_yahoo_ticker(asset.symbol, asset.market)
+    closes = [
+        (day, close)
+        for day, close in await YahooFinanceService.get_daily_closes(
+            ticker, start=start
+        )
+        if day < today
+    ]
+    if (
+        start is not None
+        and last_day is not None
+        and await _detect_retroactive_rescaling(db, asset.id, last_day, closes)
+    ):
+        logger.info(
+            "Detected split/rescaling in %s closes; resyncing full history",
+            asset.symbol,
+        )
+        closes = [
+            (day, close)
+            for day, close in await YahooFinanceService.get_daily_closes(
+                ticker, start=None
+            )
+            if day < today
+        ]
+
     for batch in _batches(closes):
         stmt = insert(AssetDailyClose).values(
             [
@@ -92,13 +151,19 @@ async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> int:
 
 
 async def sync_usd_mxn(db: AsyncSession, *, today: date) -> int:
-    """Store the missing USD/MXN closes. Returns how many rows were written."""
+    """Store the missing settled USD/MXN closes. Returns how many rows were written."""
     last_day = (await db.execute(select(func.max(UsdMxnDailyRate.day)))).scalar_one()
     start = _fetch_start(last_day, today)
     if start == today:
         return 0
 
-    rates = await YahooFinanceService.get_daily_closes(USD_MXN_TICKER, start=start)
+    rates = [
+        (day, rate)
+        for day, rate in await YahooFinanceService.get_daily_closes(
+            USD_MXN_TICKER, start=start
+        )
+        if day < today
+    ]
     for batch in _batches(rates):
         stmt = insert(UsdMxnDailyRate).values(
             [{"day": day, "rate": rate} for day, rate in batch]

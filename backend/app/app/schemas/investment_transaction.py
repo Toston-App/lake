@@ -173,6 +173,7 @@ class InvestmentTransactionInDBBase(InvestmentTransactionBase):
     quantity: Decimal
     price_per_unit: Decimal
     total_amount: Decimal
+    is_opening: bool = False
     executed_at: datetime
 
     class Config:

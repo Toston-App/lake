@@ -154,6 +154,8 @@ class PortfolioPerformance(BaseModel):
     percentage_return: float
     # Modified Dietz: absolute_return over the capital at work; same sign as it.
     money_weighted_return: float
+    # Active holdings omitted from estimated points (no price history, e.g. crypto/CETES).
+    estimated_excluded_holdings: int = 0
     data_points: list[PerformanceDataPoint]
 
 

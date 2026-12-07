@@ -218,6 +218,7 @@ def transaction_with_asset(tx: Any) -> InvestmentTransactionWithAsset:
         total_amount=tx.total_amount,
         fees=tx.fees,
         affects_cash_balance=tx.affects_cash_balance,
+        is_opening=bool(tx.is_opening),
         exchange_rate_to_usd=tx.exchange_rate_to_usd,
         exchange_rate_to_mxn=tx.exchange_rate_to_mxn,
         notes=tx.notes,

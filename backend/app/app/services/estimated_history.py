@@ -8,10 +8,11 @@ ledger implies on each day, valued at that day's close.
 An opening position records no real purchase date, so a holding opened before
 that first valuation is taken as held for as far back as prices go; dated
 buys and sells apply on their dates. The estimate starts on the first day every
-such holding's asset has a price. Holdings with no price history (crypto,
-CETES, manual assets) are left out, value and cost alike, as the snapshot
-worker does for unpriced holdings. Estimates draw the chart only: returns
-come from stored snapshots.
+ever-held holding's asset has a price (or, for dated-only portfolios, the first
+day any holding was both held and priced). Holdings with no price history
+(crypto, CETES, manual assets) are left out, value and cost alike, as the
+snapshot worker does for unpriced holdings, and counted in `excluded_holdings`.
+Estimates draw the chart only: returns come from stored snapshots.
 """
 
 from __future__ import annotations
@@ -24,9 +25,11 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import crud, models
+from app import models
 from app.core.config import settings
 from app.models.asset import Currency
 from app.services import investment_ledger as ledger
@@ -47,6 +50,12 @@ class EstimatedPoint:
     day: date
     value: Decimal  # in the requested currency
     invested: Decimal  # combined cost basis, in the requested currency
+
+
+@dataclass(frozen=True)
+class EstimatedHistory:
+    points: list[EstimatedPoint]
+    excluded_holdings: int = 0
 
 
 @dataclass(frozen=True)
@@ -85,17 +94,83 @@ def _convert(
 
 
 def _opened_before(cutoff: datetime):
-    """Ledger order for the estimate: openings recorded by `cutoff` come first."""
+    """Ledger order for the estimate: synthetic openings recorded by `cutoff` come first."""
 
     def when(entry: ledger.LedgerRow) -> datetime:
-        if entry.notes == ledger.OPENING_NOTE and entry.executed_at <= cutoff:
+        if ledger.is_opening_transaction(entry) and entry.executed_at <= cutoff:
             return _HELD_SINCE_EVER
         return entry.executed_at
 
     return when
 
 
-async def estimated_points(
+def _is_ever_held(
+    holding: models.Holding,
+    transactions: Sequence[models.InvestmentTransaction],
+    cutoff: datetime,
+) -> bool:
+    if not transactions:
+        return (holding.created_at or cutoff) <= cutoff
+    return any(
+        ledger.is_opening_transaction(t) and t.executed_at <= cutoff
+        for t in transactions
+    )
+
+
+def _was_held_before_cutoff(
+    holding: models.Holding,
+    transactions: Sequence[models.InvestmentTransaction],
+    cutoff: datetime,
+) -> bool:
+    if not transactions:
+        return (holding.created_at or cutoff) <= cutoff
+    return any(t.executed_at <= cutoff for t in transactions)
+
+
+async def _batch_transactions(
+    db: AsyncSession, holdings: Sequence[models.Holding]
+) -> dict[int, list[models.InvestmentTransaction]]:
+    holding_ids = [h.id for h in holdings]
+    if not holding_ids:
+        return {}
+    rows = (
+        (
+            await db.execute(
+                select(models.InvestmentTransaction).where(
+                    models.InvestmentTransaction.holding_id.in_(holding_ids)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_holding: dict[int, list[models.InvestmentTransaction]] = {}
+    for tx in rows:
+        by_holding.setdefault(tx.holding_id, []).append(tx)
+    return by_holding
+
+
+async def _asset_currencies(
+    db: AsyncSession, holdings: Sequence[models.Holding]
+) -> dict[int, Currency]:
+    currencies: dict[int, Currency] = {}
+    missing_asset_ids: set[int] = set()
+    for holding in holdings:
+        if "asset" not in sa_inspect(holding).unloaded and holding.asset is not None:
+            currencies[holding.asset_id] = holding.asset.currency
+        else:
+            missing_asset_ids.add(holding.asset_id)
+    if missing_asset_ids:
+        rows = await db.execute(
+            select(models.Asset.id, models.Asset.currency).where(
+                models.Asset.id.in_(missing_asset_ids)
+            )
+        )
+        currencies.update(rows.all())
+    return currencies
+
+
+async def estimated_history(
     db: AsyncSession,
     *,
     holdings: Sequence[models.Holding],
@@ -103,45 +178,96 @@ async def estimated_points(
     start: date | None,
     before: date,
     cutoff: datetime,
-) -> list[EstimatedPoint]:
+) -> EstimatedHistory:
     """Estimated valuations from `start` (or as far back as prices go) up to
     the day before `before`, the first stored or live valuation; `cutoff` is
-    when that valuation was captured."""
+    when that valuation was captured. Also reports how many active holdings
+    held before `cutoff` were excluded due to missing price history or an
+    unreplayable ledger."""
     asset_ids = sorted({h.asset_id for h in holdings})
     if not asset_ids:
-        return []
+        return EstimatedHistory(points=[], excluded_holdings=0)
     first_closes = await price_history.first_close_days(db, asset_ids)
-    rates = await price_history.usd_mxn_rates(db, since=start)
-    if not first_closes or not rates:
-        return []
+    if not first_closes:
+        return EstimatedHistory(points=[], excluded_holdings=0)
 
-    held_ever = _opened_before(cutoff)
-    candidates = []
+    tx_by_holding = await _batch_transactions(db, holdings)
+    asset_currencies = await _asset_currencies(db, holdings)
+    tz = ZoneInfo(settings.PORTFOLIO_SNAPSHOT_TIMEZONE)
+
+    candidates: list[
+        tuple[models.Holding, list[models.InvestmentTransaction], bool]
+    ] = []
+    excluded_holdings = 0
     for holding in holdings:
+        transactions = tx_by_holding.get(holding.id, [])
         if holding.asset_id not in first_closes:
+            if holding.quantity > 0 and _was_held_before_cutoff(
+                holding, transactions, cutoff
+            ):
+                excluded_holdings += 1
             continue
-        transactions = await ledger.holding_transactions(db, holding)
         if not transactions and (holding.created_at or cutoff) > cutoff:
             continue
-        candidates.append((holding, transactions))
+        ever_held = _is_ever_held(holding, transactions, cutoff)
+        if not ever_held and not any(t.executed_at <= cutoff for t in transactions):
+            continue
+        candidates.append((holding, transactions, ever_held))
     if not candidates:
-        return []
+        return EstimatedHistory(points=[], excluded_holdings=0)
 
-    first = max([first_closes[h.asset_id] for h, _ in candidates] + [rates[0][0]])
+    ever_held_starts = [
+        first_closes[h.asset_id] for h, _, ever_held in candidates if ever_held
+    ]
+    if ever_held_starts:
+        # Start when every ever-held holding has a price; dated buys added later
+        # don't clip earlier history even if their asset IPO'd recently.
+        first = max(ever_held_starts)
+    else:
+        dated_starts = [
+            max(
+                first_closes[h.asset_id],
+                min(
+                    t.executed_at.astimezone(tz).date()
+                    for t in txs
+                    if t.executed_at <= cutoff
+                ),
+            )
+            for h, txs, _ in candidates
+        ]
+        first = min(dated_starts)
+
+    needs_fx = any(
+        asset_currencies.get(h.asset_id) != currency
+        or h.cost_currency != currency
+        or any(
+            t.currency != h.cost_currency and ledger.transaction_rate(t) is None
+            for t in txs
+        )
+        for h, txs, _ in candidates
+    )
+    rates: list[tuple[date, Decimal]] = []
+    if needs_fx:
+        rates = await price_history.usd_mxn_rates(db, since=start)
+        if not rates:
+            return EstimatedHistory(points=[], excluded_holdings=0)
+        first = max(first, rates[0][0])
+
     if start is not None:
         first = max(first, start)
     last = before - timedelta(days=1)
     if first > last:
-        return []
+        return EstimatedHistory(points=[], excluded_holdings=0)
 
     days = estimate_days(first, last)
-    tz = ZoneInfo(settings.PORTFOLIO_SNAPSHOT_TIMEZONE)
     moments = [datetime.combine(day, time.max, tz) for day in days]
-    closes = await price_history.closes_by_asset(db, asset_ids, since=days[0])
-    fallback_rate = rates[-1][1]
+    candidate_asset_ids = sorted({h.asset_id for h, _, _ in candidates})
+    closes = await price_history.closes_by_asset(db, candidate_asset_ids, since=days[0])
+    fallback_rate = rates[-1][1] if needs_fx else ONE
+    held_ever = _opened_before(cutoff)
 
-    priced = []
-    for holding, transactions in candidates:
+    priced: list[_Priced] = []
+    for holding, transactions, _ in candidates:
         if not transactions:
             # A holding no transaction explains: its position, all along.
             held = Position(holding.quantity, holding.total_invested, ONE)
@@ -157,35 +283,69 @@ async def estimated_points(
                 )
             except ledger.LedgerError:
                 logger.warning("Ledger of holding %s does not replay", holding.id)
+                if holding.quantity > 0:
+                    excluded_holdings += 1
                 continue
             final_factor = final.split_factor
-        asset = await crud.asset.get(db, id=holding.asset_id)
+        asset_currency = asset_currencies.get(holding.asset_id, holding.cost_currency)
         priced.append(
             _Priced(
                 holding=holding,
-                asset_currency=asset.currency,
+                asset_currency=asset_currency,
                 positions=positions,
                 final_split_factor=final_factor,
                 closes=closes.get(holding.asset_id, []),
             )
         )
 
-    points = []
+    points: list[EstimatedPoint] = []
     for index, day in enumerate(days):
-        rate = _close_on(rates, day)
-        if rate is None:
-            continue
+        if needs_fx:
+            rate = _close_on(rates, day)
+            if rate is None:
+                continue
+        else:
+            rate = ONE
         value = invested = ZERO
+        has_position = False
         for item in priced:
             position = item.positions[index]
             close = _close_on(item.closes, day)
             if position.quantity <= 0 or close is None:
                 continue
+            has_position = True
             # Closes are split-adjusted, so value the units as they count today.
             units = position.quantity * item.final_split_factor / position.split_factor
             value += _convert(units * close, item.asset_currency, currency, rate)
             invested += _convert(
                 position.cost, item.holding.cost_currency, currency, rate
             )
+        if not points and not has_position:
+            continue
         points.append(EstimatedPoint(day=day, value=value, invested=invested))
-    return points
+    return EstimatedHistory(
+        points=points,
+        excluded_holdings=excluded_holdings if points else 0,
+    )
+
+
+async def estimated_points(
+    db: AsyncSession,
+    *,
+    holdings: Sequence[models.Holding],
+    currency: Currency,
+    start: date | None,
+    before: date,
+    cutoff: datetime,
+) -> list[EstimatedPoint]:
+    """Convenience wrapper returning only the estimated points."""
+    return (
+        await estimated_history(
+            db,
+            holdings=holdings,
+            currency=currency,
+            start=start,
+            before=before,
+            cutoff=cutoff,
+        )
+    ).points

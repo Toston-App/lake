@@ -146,7 +146,8 @@ superusers keep access there.
   date, edited or deleted rewrites the holding's position in every daily snapshot from
   the earliest affected date on, in the same database transaction. Each rewritten day
   keeps that day's price (the stored value per unit, else the last recorded asset price
-  at most 7 days older); a day with no price leaves the holding out. Deleting a holding
+  at most 7 days older, else the split-adjusted daily close at most 7 days older scaled
+  to that day's share basis); a day with no price leaves the holding out. Deleting a holding
   removes it from every snapshot. History written before this behaviour is rebuilt once
   with `python -m app.rebuild_portfolio_history --apply` (dry run without `--apply`).
 - Collection limits are capped at 100, external search terms at 100 characters, and
@@ -970,14 +971,16 @@ interface HoldingPriceHistory {
 
 #### 4. Update Holding
 
-Editing `quantity` or `avg_cost_basis` rewrites the holding's opening position (its
-"Opening position" transfer in) so that its transactions replay to the new position.
+Editing `quantity`, `avg_cost_basis`, or `cost_currency` rewrites the holding's opening
+position (`is_opening: true`) so that its transactions replay to the new position.
 Its other transactions stay as recorded, and stored history is rewritten from the
-opening's date, as for a transaction edit. An omitted field keeps its current value.
-When the other transactions alone reach the new quantity, the opening is removed. When
-they already hold more than it, the edit is refused with `409 Conflict`; edit or delete
-a transaction instead. `quantity` must be positive (`422`); delete the holding to
-remove it.
+opening's date (or across all days when `cost_currency` changes). An omitted `quantity`
+or `avg_cost_basis` keeps its current value (when only `cost_currency` changes,
+`avg_cost_basis` is converted at the current USD/MXN rate). When the other transactions
+alone reach the new position, the opening is removed. When they already exceed the new
+quantity or leave unaccounted cost with no opening units, the edit is refused with
+`409 Conflict`; edit or delete a transaction instead. `quantity` must be positive
+(`422`); delete the holding to remove it.
 
 Valuation, gain/loss, total-invested, ownership, account, and asset fields are server-owned
 and are rejected if supplied.
@@ -1048,14 +1051,15 @@ interface InvestmentTransactionWithAsset {
   total_amount: number; // quantity * price_per_unit
   fees: number;
   affects_cash_balance: boolean;
+  is_opening: boolean; // true for server-created opening position entries
   exchange_rate_to_usd: number | null;
   exchange_rate_to_mxn: number | null;
   notes: string | null;
-  broker: string | null;
   executed_at: string; // ISO datetime
   // Asset details
   symbol: string | null;
   asset_name: string | null;
+  market: Market | null;
 }
 ```
 
@@ -1087,13 +1091,14 @@ const holdingTxns = await apiCall('/transactions?holding_id=1');
     "total_amount": 3625.00,
     "fees": 4.95,
     "affects_cash_balance": true,
+    "is_opening": false,
     "exchange_rate_to_usd": 1.0,
     "exchange_rate_to_mxn": 17.15,
     "notes": "First purchase",
-    "broker": "Fidelity",
     "executed_at": "2024-01-10T14:30:00Z",
     "symbol": "AAPL",
-    "asset_name": "Apple Inc."
+    "asset_name": "Apple Inc.",
+    "market": "NASDAQ"
   }
 ]
 ```
@@ -1122,7 +1127,6 @@ interface InvestmentTransactionCreate {
   exchange_rate_to_usd?: number;  // Auto-calculated if not provided
   exchange_rate_to_mxn?: number;  // Auto-calculated if not provided
   notes?: string;
-  broker?: string;
 }
 ```
 
@@ -1142,7 +1146,6 @@ const buyTxn = await apiCall('/transactions', {
     currency: 'USD',
     fees: 0,
     affects_cash_balance: true,
-    broker: 'Fidelity',
     notes: 'Adding to position',
   }),
 });
@@ -1202,7 +1205,6 @@ interface TransactionWithAssetCreate {
   executed_at: string;          // Required, ISO datetime
   fees?: number;                // Default: 0.0
   affects_cash_balance?: boolean; // Default: false; buy/sell only
-  broker?: string;
   notes?: string;
   exchange_rate_to_usd?: number;
   exchange_rate_to_mxn?: number;
@@ -1238,7 +1240,6 @@ const result = await apiCall('/transactions/with-asset', {
     price_per_unit: 140.50,
     executed_at: new Date().toISOString(),
     fees: 0,
-    broker: 'Fidelity',
     notes: 'Initial position',
   }),
 });
@@ -1254,7 +1255,6 @@ const mxResult = await apiCall('/transactions/with-asset', {
     quantity: 100,
     price_per_unit: 17.25,
     executed_at: new Date().toISOString(),
-    broker: 'GBM+',
   }),
 });
 
@@ -1269,7 +1269,6 @@ const cryptoResult = await apiCall('/transactions/with-asset', {
     quantity: 0.5,
     price_per_unit: 42000.00,
     executed_at: new Date().toISOString(),
-    broker: 'Coinbase',
   }),
 });
 ```
@@ -1290,8 +1289,8 @@ const cryptoResult = await apiCall('/transactions/with-asset', {
     "fees": 0,
     "exchange_rate_to_usd": 1.0,
     "exchange_rate_to_mxn": 17.15,
+    "is_opening": false,
     "notes": "Initial position",
-    "broker": "Fidelity",
     "executed_at": "2024-01-15T10:30:00Z"
   },
   "asset_created": true,
@@ -1789,6 +1788,7 @@ interface PortfolioPerformance {
   absolute_return: number;
   percentage_return: number;
   money_weighted_return: number;
+  estimated_excluded_holdings: number; // active holdings omitted from estimated points (e.g. crypto/OTC)
   data_points: PerformanceDataPoint[];
 }
 ```
@@ -1808,12 +1808,15 @@ compare against a benchmark.
 **Estimated history.** Stored history starts on the first day the snapshot worker saw
 the portfolio. For the days before that, `data_points` starts with points where
 `estimated` is `true`: the positions the ledger implies on each day, valued at that
-day's closing price and USD/MXN rate. An opening position has no real purchase date, so
-a holding opened before the first stored valuation counts as held for as far back as
-prices go; dated buys, sells and splits apply on their dates. The estimate starts on the
-first day every such holding's asset has a price, and is one point per day for the last
-year and one per week before that. Holdings with no price history (crypto, CETES, manual
-assets) are left out of estimated points, value and cost alike.
+day's closing price and USD/MXN rate. An opening position (`is_opening: true`) has no real purchase date, so a holding opened
+before the first stored valuation counts as held for as far back as prices go; dated
+buys, sells and splits apply on their dates (and newly IPO'd dated buys do not clip
+earlier history of ever-held holdings). The estimate starts on the first day every
+ever-held holding's asset has a price (or, for dated-only portfolios, the earliest day
+any holding was both held and priced), and is one point per day for the last year and
+one per week before that. Holdings with no price history (crypto, CETES, manual assets)
+are left out of estimated points, value and cost alike, and counted in
+`estimated_excluded_holdings`.
 
 Estimated points are for the chart only. `start_date`, `start_value` and every return
 field cover stored snapshots and today's live value, so a portfolio entered today shows
@@ -1843,6 +1846,7 @@ const performance = await apiCall('/portfolio/performance?period=3M&currency=MXN
   "absolute_return": 100.00,
   "percentage_return": 10.00,
   "money_weighted_return": 7.84,
+  "estimated_excluded_holdings": 0,
   "data_points": [
     { "date": "2024-01-01", "value": 1000.00, "invested": 1000.00, "gain_loss": 0.00, "gain_loss_pct": 0.00, "estimated": false },
     { "date": "2024-01-02", "value": 1100.00, "invested": 1000.00, "gain_loss": 100.00, "gain_loss_pct": 10.00, "estimated": false },
@@ -1900,7 +1904,6 @@ const result = await apiCall('/transactions/with-asset', {
     price_per_unit: 150.00,
     executed_at: '2024-01-10T10:00:00Z',
     fees: 0,
-    broker: 'Fidelity',
     notes: 'Initial investment',
   }),
 });
@@ -1930,7 +1933,6 @@ await apiCall('/transactions/with-asset', {
     quantity: 500,
     price_per_unit: 17.50,
     executed_at: new Date().toISOString(),
-    broker: 'GBM+',
   }),
 });
 
@@ -1948,7 +1950,6 @@ await apiCall('/transactions/with-asset', {
     quantity: 2.5,
     price_per_unit: 2500.00,
     executed_at: new Date().toISOString(),
-    broker: 'Coinbase',
   }),
 });
 
@@ -1967,7 +1968,6 @@ await apiCall('/transactions/with-asset', {
     quantity: 20,
     price_per_unit: 420.00,
     executed_at: new Date().toISOString(),
-    broker: 'Vanguard',
   }),
 });
 ```
@@ -2046,7 +2046,6 @@ await apiCall('/transactions', {
     executed_at: new Date().toISOString(),
     currency: 'USD',
     fees: 0,
-    broker: 'Fidelity',
     notes: 'Adding to position on dip',
   }),
 });
@@ -2194,7 +2193,6 @@ const transaction = await apiCall('/transactions/with-asset', {
     quantity: 5,
     price_per_unit: 250.00,
     executed_at: new Date().toISOString(),
-    broker: 'Robinhood',
   }),
 });
 ```

@@ -5,7 +5,9 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
+from app.models.asset import Currency
 from app.models.portfolio_snapshot import PortfolioSnapshot, PortfolioSnapshotHolding
+from app.models.price_history import AssetDailyClose
 from app.services.snapshot_history import rebuild_owner
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -177,6 +179,7 @@ async def test_deleting_a_holding_removes_it_from_history(
 
     for snapshot in (await _history(db_session, test_user)).values():
         assert snapshot.positions == []
+        assert snapshot.holdings_count == 0
         assert snapshot.total_value_usd == 0
         assert snapshot.total_value_mxn == 0
         assert snapshot.total_invested_usd == 0
@@ -196,6 +199,7 @@ async def test_day_without_the_holding_is_priced_from_price_history(
 
     history = await _history(db_session, test_user)
     assert _quantity(history[10], holding.id) == Decimal("10")
+    assert history[10].holdings_count == 1
     assert history[10].total_value_usd == Decimal("900")
     assert history[10].total_invested_usd == Decimal("1000")
     # The price is more than a week older than this day: left out.
@@ -203,7 +207,90 @@ async def test_day_without_the_holding_is_priced_from_price_history(
     await _record(client, holding.id, account.id, "buy", quantity="1", days_ago=2)
     history = await _history(db_session, test_user)
     assert history[1].positions == []
+    assert history[1].holdings_count == 0
     assert history[1].total_invested_usd == 0
+
+
+async def test_backdated_buy_falls_back_to_daily_close_with_split_scaling(
+    client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
+):
+    account, asset, holding = await _position(db_session, test_user, "HISTDAILY")
+    await _record(client, holding.id, account.id, "buy", quantity="10", days_ago=12)
+    await _record(
+        client,
+        holding.id,
+        account.id,
+        "split",
+        quantity="2",
+        price_per_unit="0",
+        days_ago=5,
+    )
+
+    # Empty snapshot 10 days ago (before the split) and no AssetPrice row;
+    # only a split-adjusted daily close ($50 after the 2:1 split means $100
+    # per pre-split share 10 days ago).
+    await _snapshot(db_session, test_user, days_ago=10)
+    db_session.add(
+        AssetDailyClose(
+            asset_id=asset.id,
+            day=date.today() - timedelta(days=10),
+            close=Decimal("50"),
+            currency=Currency.USD,
+        )
+    )
+    await db_session.commit()
+
+    # Backdated buy at 11 days ago rewrites snapshot 10 days ago using the
+    # AssetDailyClose fallback scaled by final_split_factor / position.split_factor.
+    await _record(client, holding.id, account.id, "buy", quantity="2", days_ago=11)
+    history = await _history(db_session, test_user)
+    assert _quantity(history[10], holding.id) == Decimal("12")
+    assert history[10].holdings_count == 1
+    # 12 pre-split shares × ($50 split-adjusted close × 2) = $1,200.
+    assert history[10].total_value_usd == Decimal("1200")
+    assert history[10].total_invested_usd == Decimal("1200")
+
+
+async def test_legacy_snapshot_old_costs_uses_pre_edit_avg_cost(
+    client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
+):
+    account = await create_test_account(db_session, owner_id=test_user.id)
+    asset = await create_test_asset(db_session, symbol="HISTOLDCOST")
+    created = (
+        await client.post(
+            HOLDINGS,
+            json={
+                "account_id": account.id,
+                "asset_id": asset.id,
+                "quantity": 10,
+                "avg_cost_basis": 100,
+            },
+        )
+    ).json()
+    # Snapshot has a legacy mismatched row (qty 5 vs ledger qty 10) plus another
+    # holding's $1,000 cost, so total_invested_usd = 500 + 1000 = 1500.
+    await _snapshot(
+        db_session,
+        test_user,
+        days_ago=0,
+        rows=[(created["id"], asset.id, Decimal("5"), Decimal("500"))],
+        invested_usd=Decimal("1500"),
+    )
+    # Move snapshot captured_at slightly into the future so it's >= opening executed_at.
+    snap = (await _history(db_session, test_user))[0]
+    snap.captured_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    db_session.add(snap)
+    await db_session.commit()
+
+    # Change avg_cost_basis from 100 -> 200 (new cost for 10 units = 2000).
+    # Legacy row's old cost must be subtracted using PRE-edit avg cost (5 * 100 = 500),
+    # leaving 1500 - 500 + 2000 = 3000 (not 1500 - 1000 + 2000 = 2500).
+    response = await client.put(
+        f"{HOLDINGS}/{created['id']}", json={"avg_cost_basis": 200}
+    )
+    assert response.status_code == 200, response.text
+    updated = (await _history(db_session, test_user))[0]
+    assert updated.total_invested_usd == Decimal("3000")
 
 
 async def test_backdated_split_keeps_the_day_value(
@@ -246,6 +333,7 @@ async def test_rebuild_owner_drops_deleted_holdings_and_recomputes_cost(
     assert report.skipped_holdings == []
     snapshot = (await _history(db_session, test_user))[5]
     assert [p.holding_id for p in snapshot.positions] == [holding.id]
+    assert snapshot.holdings_count == 1
     assert snapshot.total_value_usd == Decimal("1200")
     assert snapshot.total_invested_usd == Decimal("1000")
 
