@@ -3,6 +3,7 @@ import logging
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Any
 
 import httpx
@@ -21,13 +22,18 @@ LOCAL_ISSUER = "local"
 CLERK_ALGORITHM = "RS256"
 
 
+@lru_cache(maxsize=4)
+def _decode_clerk_public_key(raw_b64: str) -> str:
+    return base64.b64decode(raw_b64).decode("utf-8")
+
+
 def _clerk_public_key() -> str:
-    """Decode the base64-encoded Clerk PEM public key on demand.
+    """Decode the base64-encoded Clerk PEM public key on demand (cached).
 
     Done lazily so importing this module doesn't fail if the key is not
     configured (e.g. during unit tests that don't touch Clerk auth).
     """
-    return base64.b64decode(settings.CLERK_JWT_PUBLIC_KEY).decode("utf-8")
+    return _decode_clerk_public_key(settings.CLERK_JWT_PUBLIC_KEY)
 
 
 def create_access_token(
