@@ -22,8 +22,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.utilities.axiom import get_axiom_client
 
@@ -91,12 +90,12 @@ def _http_context(request: Request) -> dict[str, Any]:
     }
 
 
-class WideEventsMiddleware(BaseHTTPMiddleware):
+class WideEventsMiddleware:
     """
-    Middleware that creates one comprehensive "wide event" per request.
+    Pure ASGI middleware that creates one comprehensive "wide event" per request.
 
-    The event is built throughout the request lifecycle and sent to Axiom
-    at the end with full context for powerful querying and debugging.
+    Avoids Starlette's BaseHTTPMiddleware stream/taskgroup overhead and only
+    builds full HTTP/header metadata when a request is actually sampled.
     """
 
     def __init__(
@@ -110,7 +109,7 @@ class WideEventsMiddleware(BaseHTTPMiddleware):
         sample_rate: float = 0.05,  # Sample 5% of successful requests
         slow_request_threshold_ms: int = 2000,  # P99 threshold
     ):
-        super().__init__(app)
+        self.app = app
         self.service_name = service_name
         self.service_version = service_version
         self.deployment_id = deployment_id
@@ -119,59 +118,60 @@ class WideEventsMiddleware(BaseHTTPMiddleware):
         self.sample_rate = sample_rate
         self.slow_request_threshold_ms = slow_request_threshold_ms
 
-    async def dispatch(self, request: Request, call_next):
-        """Process request and build wide event"""
-        start_time = time.time()
-        start_timestamp = datetime.utcnow()
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-        # Generate unique request ID
+        start_perf = time.perf_counter()
         request_id = str(uuid.uuid4())
+        path = scope.get("path", "")
+        method = scope.get("method", "")
+        is_investment = path.startswith(INVESTMENTS_PATH_PREFIX)
 
-        # Initialize the wide event with request context
         event: dict[str, Any] = {
-            # Timestamps and identifiers
-            "_time": start_timestamp.isoformat() + "Z",
             "request_id": request_id,
-            "trace_id": request.headers.get("X-Trace-ID", request_id),
-            # Service metadata
-            "service": self.service_name,
-            "version": self.service_version,
-            "environment": self.environment,
-            "deployment_id": self.deployment_id,
-            "region": self.region,
-            # HTTP request details
-            "http": _http_context(request),
-            # Network details
-            "network": {
-                "client_ip": request.client.host if request.client else None,
-                "client_port": request.client.port if request.client else None,
+            "http": {
+                "method": method,
+                "path": path,
             },
         }
 
-        # Store event in request state for enrichment by handlers
-        request.state.wide_event = event
-        request.state.request_id = request_id
+        state = scope.setdefault("state", {})
+        state["wide_event"] = event
+        state["request_id"] = request_id
 
-        # Process the request
-        error = None
-        response = None
+        status_code = 500
+        content_length: str | None = None
+        request_id_bytes = request_id.encode("ascii")
 
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code, content_length
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                headers = list(message.get("headers", ()))
+                for k, v in headers:
+                    if k == b"content-length":
+                        content_length = v.decode("latin-1")
+                        break
+                headers.append((b"x-request-id", request_id_bytes))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        error: Exception | None = None
         try:
-            response = await call_next(request)
-            event["outcome"] = "error" if response.status_code >= 400 else "success"
-            event["http"]["status_code"] = response.status_code
-
-            # Add response headers metadata
-            event["http"]["content_length"] = response.headers.get("content-length")
-
+            await self.app(scope, receive, send_wrapper)
+            event["outcome"] = "error" if status_code >= 400 else "success"
+            event["http"]["status_code"] = status_code
+            if content_length is not None:
+                event["http"]["content_length"] = content_length
         except Exception as e:
             error = e
+            status_code = 500
             event["outcome"] = "error"
             event["http"]["status_code"] = 500
 
-            # Investment exceptions can include financial values or raw provider/SQL
-            # parameters. Keep code locations, but not the free-form exception text.
-            if request.url.path.startswith(INVESTMENTS_PATH_PREFIX):
+            if is_investment:
                 event["error"] = {
                     "type": type(e).__name__,
                     "module": type(e).__module__,
@@ -186,22 +186,17 @@ class WideEventsMiddleware(BaseHTTPMiddleware):
                     "module": type(e).__module__,
                     "stack_trace": traceback.format_exc(),
                 }
-
         finally:
-            # Calculate request duration
-            duration_ms = (time.time() - start_time) * 1000
+            duration_ms = (time.perf_counter() - start_perf) * 1000.0
             event["duration_ms"] = round(duration_ms, 2)
 
-            # Complete the investment-specific contract even when validation or a
-            # dependency ended the request before the route handler ran.
-            from app.utilities.investment_telemetry import finalize_investment_response
+            if is_investment:
+                from app.utilities.investment_telemetry import (
+                    finalize_investment_response,
+                )
 
-            finalize_investment_response(
-                request,
-                event.get("http", {}).get("status_code", 500),
-            )
+                finalize_investment_response(Request(scope), status_code)
 
-            # Add performance classification
             if duration_ms < 100:
                 event["performance"] = "fast"
             elif duration_ms < 500:
@@ -211,26 +206,36 @@ class WideEventsMiddleware(BaseHTTPMiddleware):
             else:
                 event["performance"] = "very_slow"
 
-            # Tail sampling: decide whether to keep this event
-            should_log = self._should_sample(event, duration_ms)
-
-            if should_log:
-                # Send to Axiom
+            if self._should_sample(event, duration_ms):
                 axiom_client = get_axiom_client()
                 if axiom_client:
+                    req = Request(scope)
+                    event["_time"] = datetime.utcnow().isoformat() + "Z"
+                    event["trace_id"] = req.headers.get("X-Trace-ID", request_id)
+                    event["service"] = self.service_name
+                    event["version"] = self.service_version
+                    event["environment"] = self.environment
+                    event["deployment_id"] = self.deployment_id
+                    event["region"] = self.region
+                    http_ctx = _http_context(req)
+                    http_ctx["status_code"] = status_code
+                    http_ctx["content_length"] = content_length
+                    event["http"] = http_ctx
+                    client = scope.get("client")
+                    event["network"] = {
+                        "client_ip": client[0] if client else None,
+                        "client_port": client[1] if client else None,
+                    }
                     try:
-                        await asyncio.wait_for(axiom_client.log(event), timeout=0.25)
+                        if hasattr(axiom_client, "enqueue"):
+                            axiom_client.enqueue(event)
+                        else:
+                            await asyncio.wait_for(axiom_client.log(event), timeout=0.25)
                     except Exception:
                         logger.exception("Axiom event emission failed")
 
-            # Re-raise the error if one occurred
-            if error:
+            if error is not None:
                 raise error
-
-        # Add request ID to response headers for tracing
-        response.headers["X-Request-ID"] = request_id
-
-        return response
 
     def _should_sample(self, event: dict[str, Any], duration_ms: float) -> bool:
         """
@@ -337,6 +342,13 @@ def get_request_id(request: Request) -> str | None:
     return getattr(request.state, "request_id", None)
 
 
+class _Timer:
+    __slots__ = ("ms",)
+
+    def __init__(self) -> None:
+        self.ms: float = 0.0
+
+
 @contextmanager
 def timed():
     """Context manager that measures elapsed time in milliseconds.
@@ -347,9 +359,9 @@ def timed():
             await some_async_call()
         print(t.ms)  # elapsed milliseconds
     """
-    t = type("Timer", (), {"ms": 0.0})()
-    start = time.time()
+    t = _Timer()
+    start = time.perf_counter()
     try:
         yield t
     finally:
-        t.ms = round((time.time() - start) * 1000, 2)
+        t.ms = round((time.perf_counter() - start) * 1000.0, 2)
