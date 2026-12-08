@@ -975,8 +975,10 @@ Editing `quantity`, `avg_cost_basis`, or `cost_currency` rewrites the holding's 
 position (`is_opening: true`) so that its transactions replay to the new position.
 Its other transactions stay as recorded, and stored history is rewritten from the
 opening's date (or across all days when `cost_currency` changes). An omitted `quantity`
-or `avg_cost_basis` keeps its current value (when only `cost_currency` changes,
-`avg_cost_basis` is converted at the current USD/MXN rate). When the other transactions
+or `avg_cost_basis` keeps its current value; when only `cost_currency` changes, only
+the opening position (if any) is re-denominated at the current USD/MXN rate while dated
+transactions replay in the new `cost_currency` using their stored historical FX rates.
+When the other transactions
 alone reach the new position, the opening is removed. When they already exceed the new
 quantity or leave unaccounted cost with no opening units, the edit is refused with
 `409 Conflict`; edit or delete a transaction instead. `quantity` must be positive

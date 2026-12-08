@@ -33,7 +33,6 @@ from app.services import investment_ledger as ledger
 from app.services import investments as investment_service
 from app.services import price_history
 from app.services.errors import ServiceError
-from app.services.portfolio_snapshot import portfolio_today
 from app.utilities.investment_telemetry import (
     add_investment_context,
     complete_investment_event,
@@ -217,8 +216,8 @@ async def create_transaction_with_asset(
         transaction_id=result.transaction.id,
     )
     if result.holding_created:
-        background_tasks.add_task(
-            price_history.sync_new_asset, result.asset_id, today=portfolio_today()
+        price_history.schedule_new_asset_sync(
+            result.asset_id, background_tasks=background_tasks
         )
     complete_investment_event(
         request,
@@ -247,18 +246,16 @@ async def get_transaction(
     """
     add_investment_context(request, transaction_id=transaction_id)
     with investment_stage(request, "database_query"):
-        if crud.user.is_superuser(current_user):
-            transaction = await crud.investment_transaction.get(db, id=transaction_id)
-        else:
-            transaction = await crud.investment_transaction.get_by_id_and_owner(
-                db, transaction_id=transaction_id, owner_id=current_user.id
-            )
+        owner_id = None if crud.user.is_superuser(current_user) else current_user.id
+        transaction = await crud.investment_transaction.get_with_asset(
+            db, transaction_id=transaction_id, owner_id=owner_id
+        )
     if not transaction:
         fail_investment_event(request, reason="transaction_not_found")
         raise HTTPException(status_code=404, detail="Transaction not found")
 
-    holding = await crud.holding.get(db, id=transaction.holding_id)
-    asset = await crud.asset.get(db, id=holding.asset_id) if holding else None
+    holding = transaction.holding
+    asset = holding.asset if holding else None
 
     add_investment_context(
         request,
@@ -269,27 +266,7 @@ async def get_transaction(
         transaction_type=transaction.transaction_type,
     )
     complete_investment_event(request)
-    return InvestmentTransactionWithAsset(
-        id=transaction.id,
-        owner_id=transaction.owner_id,
-        account_id=transaction.account_id,
-        holding_id=transaction.holding_id,
-        transaction_type=transaction.transaction_type,
-        quantity=transaction.quantity,
-        price_per_unit=transaction.price_per_unit,
-        currency=transaction.currency,
-        total_amount=transaction.total_amount,
-        fees=transaction.fees,
-        affects_cash_balance=transaction.affects_cash_balance,
-        is_opening=bool(transaction.is_opening),
-        exchange_rate_to_usd=transaction.exchange_rate_to_usd,
-        exchange_rate_to_mxn=transaction.exchange_rate_to_mxn,
-        notes=transaction.notes,
-        executed_at=transaction.executed_at,
-        symbol=asset.symbol if asset else None,
-        asset_name=asset.name if asset else None,
-        market=asset.market if asset else None,
-    )
+    return investment_service.transaction_with_asset(transaction)
 
 
 @router.put("/{transaction_id}", response_model=InvestmentTransaction)

@@ -20,11 +20,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING
 
-from sqlalchemy import Date, DateTime, bindparam, select, text
+from sqlalchemy import DateTime, bindparam, select, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -33,7 +32,17 @@ from app import crud, models
 from app.models.asset import Currency
 from app.models.investment_transaction import TransactionType
 from app.models.portfolio_snapshot import PortfolioSnapshot, PortfolioSnapshotHolding
-from app.services import investment_ledger as ledger
+from app.services import price_history
+from app.services.ledger_math import (
+    POSITION_TOLERANCE,
+    HoldingBefore,
+    LedgerEntry,
+    LedgerError,
+    LedgerRow,
+    apply_to_position,
+    backed_ledger_entries,
+    transaction_rate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,15 +51,14 @@ ONE = Decimal("1")
 PRICE_MAX_AGE = timedelta(days=7)
 _LAST = 2**63
 
-if TYPE_CHECKING:
-    Moment = Callable[[ledger.LedgerRow], datetime]
+Moment = Callable[[LedgerRow], datetime]
 
 
-def _executed(entry: ledger.LedgerRow) -> datetime:
+def _executed(entry: LedgerRow) -> datetime:
     return entry.executed_at
 
 
-def _recorded(entry: ledger.LedgerRow) -> datetime:
+def _recorded(entry: LedgerRow) -> datetime:
     return entry.created_at or entry.executed_at
 
 
@@ -61,44 +69,60 @@ class Position:
     split_factor: Decimal  # product of the split ratios applied so far
 
 
+@dataclass(frozen=True)
+class ReplayResult:
+    positions: list[Position]
+    final_split_factor: Decimal
+
+
 def positions_at(
-    entries: Sequence[ledger.LedgerRow],
+    entries: Sequence[LedgerRow],
     moments: Sequence[datetime],
     *,
     cost_currency: Currency,
     fallback_rate: Decimal,
     when: Moment = _executed,
-) -> list[Position]:
-    """The position after every entry dated at or before each of `moments`.
+) -> ReplayResult:
+    """The position after every entry dated at or before each of ``moments``,
+    plus the final split factor after replaying the full ledger.
 
-    `moments` must be ascending. Raises LedgerError when the ledger, in that
-    order, removes more units than were held.
+    ``moments`` must be ascending. Raises ``LedgerError`` when the ledger, in
+    that order, removes more units than were held.
     """
     ordered = sorted(entries, key=lambda e: (when(e), e.id or _LAST))
     quantity, cost, factor = ZERO, ZERO, ONE
     index = 0
-    result = []
+    result: list[Position] = []
+
+    def _step(entry: LedgerRow) -> None:
+        nonlocal quantity, cost, factor
+        quantity, cost = apply_to_position(
+            quantity,
+            cost,
+            entry,
+            cost_currency=cost_currency,
+            usd_mxn_rate=transaction_rate(entry) or fallback_rate,
+        )
+        if entry.transaction_type == TransactionType.SPLIT:
+            factor *= entry.quantity
+
     for moment in moments:
         while index < len(ordered) and when(ordered[index]) <= moment:
-            entry = ordered[index]
-            quantity, cost = ledger.apply_to_position(
-                quantity,
-                cost,
-                entry,
-                cost_currency=cost_currency,
-                usd_mxn_rate=ledger.transaction_rate(entry) or fallback_rate,
-            )
-            if entry.transaction_type == TransactionType.SPLIT:
-                factor *= entry.quantity
+            _step(ordered[index])
             index += 1
         result.append(Position(quantity, cost, factor))
-    return result
+
+    while index < len(ordered):
+        _step(ordered[index])
+        index += 1
+
+    return ReplayResult(positions=result, final_split_factor=factor)
 
 
 async def _snapshots(
     db: AsyncSession, owner_id: int, since: datetime | None
 ) -> list[PortfolioSnapshot]:
-    """The owner's snapshots captured at or after `since`, locked, oldest first."""
+    """The owner's snapshots captured at or after ``since``, locked, oldest first."""
     query = select(PortfolioSnapshot).where(PortfolioSnapshot.owner_id == owner_id)
     if since is not None:
         query = query.where(PortfolioSnapshot.captured_at >= since)
@@ -143,42 +167,6 @@ async def _prices_at(
     }
 
 
-_DAILY_CLOSES_AT = text(
-    """
-    SELECT t.idx, c.close, c.currency
-    FROM unnest(CAST(:days AS date[])) WITH ORDINALITY AS t(day, idx)
-    JOIN LATERAL (
-        SELECT close, currency FROM asset_daily_close
-        WHERE asset_id = :asset_id
-          AND day <= t.day
-          AND day >= t.day - CAST(:max_age_days AS integer)
-        ORDER BY day DESC
-        LIMIT 1
-    ) c ON true
-    """
-).bindparams(bindparam("days", type_=ARRAY(Date)))
-
-
-async def _daily_closes_at(
-    db: AsyncSession, asset_id: int, days: Sequence[date]
-) -> dict[int, tuple[Decimal, Currency]]:
-    """The asset's last split-adjusted daily close on or before each day."""
-    if not days:
-        return {}
-    rows = await db.execute(
-        _DAILY_CLOSES_AT,
-        {
-            "days": list(days),
-            "asset_id": asset_id,
-            "max_age_days": PRICE_MAX_AGE.days,
-        },
-    )
-    return {
-        int(idx) - 1: (Decimal(close), Currency(currency))
-        for idx, close, currency in rows.all()
-    }
-
-
 def _unit_value(
     price: Decimal, currency: Currency, usd_mxn_rate: Decimal
 ) -> tuple[Decimal, Decimal]:
@@ -206,7 +194,6 @@ def _add_invested(
 class _Target:
     holding_id: int
     asset_id: int
-    cost_currency: Currency
 
 
 async def _rewrite_rows(
@@ -218,12 +205,12 @@ async def _rewrite_rows(
     *,
     final_split_factor: Decimal = ONE,
 ) -> list[Decimal | None]:
-    """Set the holding's row in each snapshot to `new`; adjusts total values.
+    """Set the holding's row in each snapshot to ``new``; adjusts total values.
 
-    `row_factors[i]` is the split factor the existing row's quantity reflects,
+    ``row_factors[i]`` is the split factor the existing row's quantity reflects,
     so its value per unit converts to the new quantity's units. When no live
-    `assetprice` exists for an unpriced day, falls back to `asset_daily_close`
-    scaled by `final_split_factor / position.split_factor`. Returns the cost
+    ``assetprice`` exists for an unpriced day, falls back to ``asset_daily_close``
+    scaled by ``final_split_factor / position.split_factor``. Returns the cost
     each snapshot now counts for the holding (None: no row).
     """
     rows = [_row(s, target.holding_id) for s in snapshots]
@@ -237,7 +224,7 @@ async def _rewrite_rows(
     )
     price_by_snapshot = {unpriced[k]: v for k, v in prices.items()}
     still_unpriced = [i for i in unpriced if i not in price_by_snapshot]
-    daily_closes = await _daily_closes_at(
+    daily_closes = await price_history.daily_closes_on(
         db, target.asset_id, [snapshots[i].snapshot_date for i in still_unpriced]
     )
     daily_close_by_snapshot = {still_unpriced[k]: v for k, v in daily_closes.items()}
@@ -295,24 +282,24 @@ async def rewrite_holding(
     db: AsyncSession,
     holding: models.Holding,
     *,
-    before: Sequence[ledger.LedgerEntry],
-    after: Sequence[ledger.LedgerEntry],
+    before: HoldingBefore,
+    after: Sequence[LedgerEntry],
     fallback_rate: Decimal,
-    previous_avg_cost_basis: Decimal | None = None,
-    old_cost_currency: Currency | None = None,
     every_day: bool = False,
 ) -> int:
-    """Rewrite the holding's past positions after its ledger went from `before`
-    to `after`. Only days from the earliest changed entry on are touched, or
-    all of them with `every_day`. Returns how many snapshots were rewritten.
-    Does not commit.
+    """Rewrite the holding's past positions after its ledger went from ``before``
+    to ``after``. Only days from the earliest changed entry on are touched, or
+    all of them with ``every_day`` or a cost-currency change. Returns how many
+    snapshots were rewritten. Does not commit.
 
     The days' invested totals change by the holding's cost difference. Where
-    a day's row doesn't match `before` (history written before the ledger was
-    complete), its old cost is taken as row quantity × `previous_avg_cost_basis`.
+    a day's row doesn't match ``before.entries`` (history written before the
+    ledger was complete), its old cost is taken as row quantity ×
+    ``before.avg_cost_basis``.
     """
-    changed = set(before) ^ set(after)
-    if every_day:
+    currency_changed = before.cost_currency != holding.cost_currency
+    changed = set(before.entries) ^ set(after)
+    if every_day or currency_changed:
         since = None
     elif changed:
         since = min(e.executed_at for e in changed)
@@ -323,30 +310,24 @@ async def rewrite_holding(
     if not snapshots:
         return 0
     moments = [s.captured_at for s in snapshots]
-    old_currency = old_cost_currency or holding.cost_currency
-    fallback_avg_cost = (
-        previous_avg_cost_basis
-        if previous_avg_cost_basis is not None
-        else holding.avg_cost_basis
-    )
     try:
         old = positions_at(
-            before,
+            before.entries,
             moments,
-            cost_currency=old_currency,
+            cost_currency=before.cost_currency,
             fallback_rate=fallback_rate,
-        )
-    except ledger.LedgerError:
+        ).positions
+    except LedgerError:
         # An old ledger that doesn't add up: its rows' costs are estimated.
         old = [Position(ZERO, ZERO, ONE)] * len(moments)
     try:
-        *new, final = positions_at(
+        replayed = positions_at(
             after,
-            [*moments, datetime.max.replace(tzinfo=timezone.utc)],
+            moments,
             cost_currency=holding.cost_currency,
             fallback_rate=fallback_rate,
         )
-    except ledger.LedgerError:
+    except LedgerError:
         # The new ledger was validated before this; never block the change.
         logger.warning("Holding %s history not rewritten", holding.id, exc_info=True)
         return 0
@@ -357,26 +338,26 @@ async def rewrite_holding(
         if row is None
         else (
             position.cost
-            if abs(position.quantity - row.quantity) <= ledger.POSITION_TOLERANCE
-            else row.quantity * fallback_avg_cost
+            if abs(position.quantity - row.quantity) <= POSITION_TOLERANCE
+            else row.quantity * before.avg_cost_basis
         )
         for row, position in zip(had_rows, old, strict=True)
     ]
     counted = await _rewrite_rows(
         db,
         snapshots,
-        _Target(holding.id, holding.asset_id, holding.cost_currency),
-        new,
+        _Target(holding.id, holding.asset_id),
+        replayed.positions,
         [p.split_factor for p in old],
-        final_split_factor=final.split_factor,
+        final_split_factor=replayed.final_split_factor,
     )
     for snapshot, old_cost, new_cost in zip(snapshots, old_costs, counted, strict=True):
-        if old_currency == holding.cost_currency:
+        if before.cost_currency == holding.cost_currency:
             _add_invested(
                 snapshot, holding.cost_currency, (new_cost or ZERO) - old_cost
             )
         else:
-            _add_invested(snapshot, old_currency, -old_cost)
+            _add_invested(snapshot, before.cost_currency, -old_cost)
             _add_invested(snapshot, holding.cost_currency, new_cost or ZERO)
     return len(snapshots)
 
@@ -418,17 +399,16 @@ async def rebuild_owner(
             "cost_currency": holding.cost_currency,
             "fallback_rate": fallback_rate,
         }
-        *new, final = positions_at(
-            entries,
-            [*moments, datetime.max.replace(tzinfo=timezone.utc)],
-            **kwargs,
-        )
+        replayed = positions_at(entries, moments, **kwargs)
+        new = replayed.positions
         # Rows written by the worker followed the order transactions were
         # recorded in; rows already rebuilt follow execution order. Use the
         # split factor of whichever replay matches the stored quantity.
         try:
-            recorded = positions_at(entries, moments, when=_recorded, **kwargs)
-        except ledger.LedgerError:
+            recorded = positions_at(
+                entries, moments, when=_recorded, **kwargs
+            ).positions
+        except LedgerError:
             recorded = new
         factors = []
         for snapshot, by_execution, by_record in zip(
@@ -436,14 +416,13 @@ async def rebuild_owner(
         ):
             row = _row(snapshot, holding.id)
             matches_record = row is not None and (
-                abs(row.quantity - by_record.quantity) <= ledger.POSITION_TOLERANCE
-                and abs(row.quantity - by_execution.quantity)
-                > ledger.POSITION_TOLERANCE
+                abs(row.quantity - by_record.quantity) <= POSITION_TOLERANCE
+                and abs(row.quantity - by_execution.quantity) > POSITION_TOLERANCE
             )
             factors.append(
                 by_record.split_factor if matches_record else by_execution.split_factor
             )
-        plans.append((holding, new, factors, final.split_factor))
+        plans.append((holding, new, factors, replayed.final_split_factor))
     if report.skipped_holdings:
         return report
 
@@ -466,7 +445,7 @@ async def rebuild_owner(
         counted = await _rewrite_rows(
             db,
             snapshots,
-            _Target(holding.id, holding.asset_id, holding.cost_currency),
+            _Target(holding.id, holding.asset_id),
             new,
             factors,
             final_split_factor=final_factor,
@@ -480,44 +459,10 @@ async def rebuild_owner(
 
 async def _backed_entries(
     db: AsyncSession, holding: models.Holding, fallback_rate: Decimal
-) -> list[ledger.LedgerEntry] | None:
+) -> list[LedgerEntry] | None:
     """The holding's ledger, plus an unsaved opening for units it doesn't
     explain. None when no opening can explain the stored position."""
-    transactions = await ledger.holding_transactions(db, holding)
-    entries = ledger.ledger_entries(transactions)
-    stored = (holding.quantity, holding.total_invested)
-    try:
-        replayed = ledger.replay_position(
-            entries, cost_currency=holding.cost_currency, fallback_rate=fallback_rate
-        )
-        if ledger.same_position(replayed, stored):
-            return entries
-    except ledger.LedgerError:
-        pass
-    opening = ledger.opening_position(
-        entries,
-        current=stored,
-        cost_currency=holding.cost_currency,
-        fallback_rate=fallback_rate,
+    transactions = await crud.investment_transaction.get_all_by_holding(
+        db, holding_id=holding.id, owner_id=holding.owner_id
     )
-    if opening is None or opening[0] <= 0:
-        return None
-    quantity, cost = opening
-    executed_at = ledger.opening_date(holding, entries)
-    return [
-        *entries,
-        ledger.LedgerEntry(
-            id=None,
-            transaction_type=TransactionType.TRANSFER_IN,
-            quantity=quantity,
-            price_per_unit=cost / quantity,
-            total_amount=cost,
-            fees=ZERO,
-            currency=holding.cost_currency,
-            exchange_rate_to_usd=None,
-            exchange_rate_to_mxn=None,
-            executed_at=executed_at,
-            created_at=executed_at,
-            is_opening=True,
-        ),
-    ]
+    return backed_ledger_entries(holding, transactions, fallback_rate=fallback_rate)
