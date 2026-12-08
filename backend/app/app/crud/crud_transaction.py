@@ -33,6 +33,7 @@ async def get_multi_by_owner_with_filters(
     transaction_type: Optional[List[TransactionType]] = None,
     recurring: Optional[bool] = None,
     params: AbstractParams | None = None,
+    load_relations: bool = True,
 ) -> Page[Union[Expense, Income, Transfer]]:
     # =========================================================================
     # PHASE 1: Build a UNION query to get the correct IDs for the page
@@ -50,17 +51,16 @@ async def get_multi_by_owner_with_filters(
         .where(Expense.owner_id == owner_id)
     )
 
-    income_subquery = (
-        select(
-            Income.id.label("id"),
-            literal_column("'income'").label("type"),
-            Income.date.label("date"),
-            Income.created_at.label("created_at"),
+    income_subquery = select(
+        Income.id.label("id"),
+        literal_column("'income'").label("type"),
+        Income.date.label("date"),
+        Income.created_at.label("created_at"),
+    ).where(Income.owner_id == owner_id)
+    if categories:
+        income_subquery = income_subquery.join(
+            Subcategory, Income.subcategory_id == Subcategory.id, isouter=True
         )
-        # We still need this join for filtering by category later
-        .join(Subcategory, Income.subcategory_id == Subcategory.id, isouter=True)
-        .where(Income.owner_id == owner_id)
-    )
 
     transfer_subquery = (
         select(
@@ -173,43 +173,40 @@ async def get_multi_by_owner_with_filters(
 
         # Fetch all the necessary objects in targeted queries
         if expense_ids:
-            expenses = (await db.execute(
-                select(Expense)
-                .options(
+            stmt = select(Expense).where(Expense.id.in_(expense_ids))
+            if load_relations:
+                stmt = stmt.options(
                     joinedload(Expense.account),
                     joinedload(Expense.category).selectinload(Category.subcategories),
                     joinedload(Expense.subcategory),
                     joinedload(Expense.place),
                 )
-                .where(Expense.id.in_(expense_ids))
-            )).scalars().all()
+            expenses = (await db.execute(stmt)).scalars().all()
             for e in expenses:
                 e.type = "expense"
                 final_results[('expense', e.id)] = e
 
         if income_ids:
-            incomes = (await db.execute(
-                select(Income)
-                .options(
+            stmt = select(Income).where(Income.id.in_(income_ids))
+            if load_relations:
+                stmt = stmt.options(
                     joinedload(Income.account),
                     joinedload(Income.subcategory).joinedload(Subcategory.category).selectinload(Category.subcategories),
                     joinedload(Income.place),
                 )
-                .where(Income.id.in_(income_ids))
-            )).scalars().all()
+            incomes = (await db.execute(stmt)).scalars().all()
             for i in incomes:
                 i.type = "income"
                 final_results[('income', i.id)] = i
 
         if transfer_ids:
-            transfers = (await db.execute(
-                select(Transfer)
-                .options(
+            stmt = select(Transfer).where(Transfer.id.in_(transfer_ids))
+            if load_relations:
+                stmt = stmt.options(
                     joinedload(Transfer.account_from),
                     joinedload(Transfer.account_to),
                 )
-                .where(Transfer.id.in_(transfer_ids))
-            )).scalars().all()
+            transfers = (await db.execute(stmt)).scalars().all()
             for t in transfers:
                 t.type = "transfer"
                 final_results[('transfer', t.id)] = t

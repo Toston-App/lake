@@ -69,6 +69,7 @@ async def read_transactions(
             places=places,
             transaction_type=transaction_type,
             recurring=recurring,
+            load_relations=False,
         )
 
     enrich_event(
