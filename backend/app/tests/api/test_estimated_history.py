@@ -12,7 +12,7 @@ from app.models.portfolio_snapshot import PortfolioSnapshot
 from app.models.price_history import AssetDailyClose, UsdMxnDailyRate
 from app.services import price_history
 from app.services.estimated_history import estimate_days
-from app.services.investment_ledger import OPENING_NOTE
+from app.services.ledger_math import OPENING_NOTE
 from app.services.portfolio_snapshot import portfolio_today
 from app.services.yahoo_finance import YahooFinanceService
 from httpx import AsyncClient
@@ -447,7 +447,7 @@ async def test_sync_fetches_full_history_then_recent_days(
     )
     monkeypatch.setattr(YahooFinanceService, "get_daily_closes", fetch)
 
-    assert await price_history.sync_asset(db_session, asset, today=today) == 2
+    assert (await price_history.sync_asset(db_session, asset, today=today)).written == 2
     assert fetch.await_args.kwargs["start"] is None
 
     fetch.return_value = [(date(2026, 12, 2), Decimal("12"))]
@@ -459,9 +459,9 @@ async def test_sync_fetches_full_history_then_recent_days(
 
     # Up to date: nothing to fetch.
     fetch.reset_mock()
-    assert (
-        await price_history.sync_asset(db_session, asset, today=date(2026, 12, 3)) == 0
-    )
+    outcome = await price_history.sync_asset(db_session, asset, today=date(2026, 12, 3))
+    assert outcome.written == 0
+    assert outcome.settled is True
     fetch.assert_not_awaited()
 
 
@@ -478,8 +478,8 @@ async def test_sync_detects_stock_split_and_resyncs_full_history(
     monkeypatch.setattr(YahooFinanceService, "get_daily_closes", fetch)
 
     assert (
-        await price_history.sync_asset(db_session, asset, today=date(2026, 12, 3)) == 3
-    )
+        await price_history.sync_asset(db_session, asset, today=date(2026, 12, 3))
+    ).written == 3
 
     # After a 2:1 split, Yahoo rescales earlier closes by half.
     rescaled_window = [
@@ -494,8 +494,8 @@ async def test_sync_detects_stock_split_and_resyncs_full_history(
     fetch.reset_mock()
     fetch.side_effect = [rescaled_window, rescaled_full]
 
-    written = await price_history.sync_asset(db_session, asset, today=date(2026, 12, 8))
-    assert written == 4
+    outcome = await price_history.sync_asset(db_session, asset, today=date(2026, 12, 8))
+    assert outcome.written == 4
     assert fetch.await_count == 2
     assert fetch.await_args_list[0].kwargs["start"] == date(2026, 11, 25)
     assert fetch.await_args_list[1].kwargs["start"] is None
@@ -512,21 +512,23 @@ async def test_sync_skips_weekend_and_monday_when_friday_close_stored(
     monkeypatch.setattr(YahooFinanceService, "get_daily_closes", fetch)
 
     # First sync on Saturday stores Friday's close.
-    assert (
-        await price_history.sync_asset(db_session, asset, today=date(2026, 12, 5)) == 1
-    )
+    outcome = await price_history.sync_asset(db_session, asset, today=date(2026, 12, 5))
+    assert outcome.written == 1
+    assert outcome.settled is True
     fetch.reset_mock()
 
     # Saturday, Sunday, and Monday all skip because Friday is the last weekday.
     for day in (date(2026, 12, 5), date(2026, 12, 6), date(2026, 12, 7)):
-        assert await price_history.sync_asset(db_session, asset, today=day) == 0
+        skip = await price_history.sync_asset(db_session, asset, today=day)
+        assert skip.written == 0
+        assert skip.settled is True
     fetch.assert_not_awaited()
 
     # Tuesday fetches Monday's close.
     fetch.return_value = [(friday, Decimal("100")), (date(2026, 12, 7), Decimal("102"))]
     assert (
-        await price_history.sync_asset(db_session, asset, today=date(2026, 12, 8)) == 2
-    )
+        await price_history.sync_asset(db_session, asset, today=date(2026, 12, 8))
+    ).written == 2
     fetch.assert_awaited_once()
 
 
@@ -543,7 +545,7 @@ async def test_sync_ignores_intraday_bar_for_today(
     )
     monkeypatch.setattr(YahooFinanceService, "get_daily_closes", fetch)
 
-    assert await price_history.sync_asset(db_session, asset, today=today) == 1
+    assert (await price_history.sync_asset(db_session, asset, today=today)).written == 1
     closes = await price_history.closes_by_asset(db_session, [asset.id], since=None)
     assert closes[asset.id] == [(date(2026, 12, 7), Decimal("100"))]
 
@@ -555,9 +557,9 @@ async def test_sync_skips_markets_without_history(
     fetch = AsyncMock()
     monkeypatch.setattr(YahooFinanceService, "get_daily_closes", fetch)
 
-    assert (
-        await price_history.sync_asset(db_session, asset, today=date(2026, 12, 7)) == 0
-    )
+    outcome = await price_history.sync_asset(db_session, asset, today=date(2026, 12, 7))
+    assert outcome.written == 0
+    assert outcome.settled is True
     fetch.assert_not_awaited()
 
 
@@ -565,7 +567,9 @@ async def test_sync_usd_mxn_upserts_rates(db_session: AsyncSession, monkeypatch)
     fetch = AsyncMock(return_value=[(date(2026, 12, 1), Decimal("19.5"))])
     monkeypatch.setattr(YahooFinanceService, "get_daily_closes", fetch)
 
-    assert await price_history.sync_usd_mxn(db_session, today=date(2026, 12, 7)) == 1
+    assert (
+        await price_history.sync_usd_mxn(db_session, today=date(2026, 12, 7))
+    ).written == 1
     assert fetch.await_args.args == (price_history.USD_MXN_TICKER,)
     rates = await price_history.usd_mxn_rates(db_session, since=None)
     assert rates == [(date(2026, 12, 1), Decimal("19.5"))]
@@ -584,5 +588,88 @@ async def test_sync_stores_histories_longer_than_one_query(
     )
 
     stored = await price_history.sync_asset(db_session, asset, today=date(2026, 12, 7))
-    assert stored == 12_000
+    assert stored.written == 12_000
     assert await _close_count(db_session, asset.id) == 12_000
+
+
+async def test_empty_zero_quantity_holding_does_not_clip_estimated_history(
+    client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
+):
+    account, old_asset, _ = await _holding(db_session, test_user, symbol="OLDHIST")
+    await _history(
+        db_session,
+        old_asset.id,
+        {5: "100", 4: "100", 3: "100", 2: "100", 1: "100"},
+    )
+    # Empty 0-quantity holding with recent IPO price history and no transactions.
+    empty_asset = await create_test_asset(db_session, symbol="EMPTYIPO")
+    await _history(db_session, empty_asset.id, {1: "50"})
+    await create_test_holding(
+        db_session,
+        owner_id=test_user.id,
+        account_id=account.id,
+        asset_id=empty_asset.id,
+        quantity=Decimal("0"),
+        avg_cost_basis=Decimal("0"),
+    )
+
+    data = await _performance(client, period="ALL", currency="USD")
+    estimated = [p for p in data["data_points"] if p["estimated"]]
+    assert [p["date"] for p in estimated] == [
+        _day(d).isoformat() for d in (5, 4, 3, 2, 1)
+    ]
+
+
+async def test_unpriced_holding_bought_today_is_not_counted_as_excluded(
+    client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
+):
+    account, stock_asset, _ = await _holding(db_session, test_user, symbol="PRICED2")
+    await _history(db_session, stock_asset.id, {3: "100", 2: "110", 1: "120"})
+
+    btc = await create_test_asset(db_session, symbol="BTCTODAY", market=Market.CRYPTO)
+    btc_holding = await create_test_holding(
+        db_session,
+        owner_id=test_user.id,
+        account_id=account.id,
+        asset_id=btc.id,
+        quantity=Decimal("1"),
+        avg_cost_basis=Decimal("50000"),
+    )
+    # Bought today (before live cutoff, but not held during any estimated day < today).
+    await create_test_investment_transaction(
+        db_session,
+        owner_id=test_user.id,
+        account_id=account.id,
+        holding_id=btc_holding.id,
+        quantity=Decimal("1"),
+        price_per_unit=Decimal("50000"),
+        executed_at=_at(0),
+    )
+
+    data = await _performance(client, period="1W")
+    assert len([p for p in data["data_points"] if p["estimated"]]) == 3
+    assert data["estimated_excluded_holdings"] == 0
+
+
+async def test_all_period_fx_query_is_bounded_by_first_estimated_day(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    test_user,
+    enable_investments,
+    monkeypatch,
+):
+    _, asset, _ = await _holding(db_session, test_user, symbol="FXBOUND")
+    await _history(db_session, asset.id, {3: "100", 2: "110", 1: "120"})
+
+    seen_since: list[date | None] = []
+    real_usd_mxn_rates = price_history.usd_mxn_rates
+
+    async def _spy_rates(db, *, since):
+        seen_since.append(since)
+        return await real_usd_mxn_rates(db, since=since)
+
+    monkeypatch.setattr(price_history, "usd_mxn_rates", _spy_rates)
+
+    data = await _performance(client, period="ALL", currency="MXN")
+    assert len([p for p in data["data_points"] if p["estimated"]]) == 3
+    assert seen_since == [_day(3)]

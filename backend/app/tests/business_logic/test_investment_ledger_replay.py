@@ -6,7 +6,7 @@ from decimal import Decimal
 import pytest
 from app.models.asset import Currency
 from app.models.investment_transaction import InvestmentTransaction, TransactionType
-from app.services.investment_ledger import (
+from app.services.ledger_math import (
     LedgerError,
     opening_position,
     replay_position,
@@ -92,3 +92,37 @@ def test_opening_replays_to_the_stored_position(ledger, current, expected):
 
 def test_no_opening_when_transactions_exceed_the_stored_position():
     assert opening([tx(1, BUY, "5")], ("1", "100")) is None
+
+
+def test_no_opening_when_residual_cost_cannot_cross_a_full_sale():
+    # Residual +250 after BUY 5 @ 100 cannot pass backwards across SELL 10 @ 120.
+    assert (
+        opening(
+            [tx(1, SELL, "10", price="120"), tx(2, BUY, "5", price="100")],
+            ("5", "750"),
+        )
+        is None
+    )
+    # Pure BUY/SELL/BUY with mismatched post-sale cost must also return None.
+    assert (
+        opening(
+            [
+                tx(1, BUY, "10", price="100"),
+                tx(2, SELL, "10", price="100"),
+                tx(3, BUY, "5", price="100"),
+            ],
+            ("5", "4995"),
+        )
+        is None
+    )
+
+
+def test_opening_preserves_six_decimal_fractional_positions_after_partial_sell():
+    # A partial sell leaving 0.000001 units (minimum 6-decimal API step) is NOT a full sale.
+    found = opening(
+        [tx(1, SELL, "0.999999", price="100000")],
+        ("0.000001", "0.10"),
+    )
+    assert found is not None
+    assert found[0] == Decimal("1")
+    assert found[1] == Decimal("100000")

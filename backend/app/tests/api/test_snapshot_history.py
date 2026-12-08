@@ -353,3 +353,113 @@ async def test_change_after_the_last_snapshot_touches_nothing(
     history = await _history(db_session, test_user)
     assert history[5].total_value_usd == Decimal("1200")
     assert _quantity(history[5], holding.id) == Decimal("10")
+
+
+async def test_all_ledger_mutations_obey_strict_for_update_lock_order(
+    client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
+):
+    """Every ledger write path must lock in order:
+    Holding → PortfolioSnapshot → Account → User (preventing AB-BA deadlocks)."""
+    import re
+
+    from sqlalchemy import event
+
+    lock_rank = {"holding": 0, "portfolio_snapshot": 1, "account": 2, "user": 3}
+    recorded_locks: list[str] = []
+
+    def _capture_for_update(_conn, _cursor, statement, *_args):
+        if "FOR UPDATE" not in statement.upper():
+            return
+        match = re.search(r"FROM\s+\"?([a-zA-Z_]+)\"?", statement, re.IGNORECASE)
+        if match:
+            table = match.group(1).lower()
+            if table in lock_rank:
+                recorded_locks.append(table)
+
+    def _assert_monotone_locks(label: str) -> None:
+        ranks = [lock_rank[t] for t in recorded_locks]
+        assert ranks == sorted(ranks), (
+            f"{label} violated lock order Holding → PortfolioSnapshot → Account → User: "
+            f"{recorded_locks}"
+        )
+
+    account = await create_test_account(db_session, owner_id=test_user.id)
+    account.current_balance = 100000
+    test_user.balance_total = 100000
+    db_session.add_all([account, test_user])
+    await db_session.commit()
+
+    asset = await create_test_asset(db_session, symbol="LOCKORD")
+    await _snapshot(db_session, test_user, days_ago=10)
+
+    sync_engine = db_session.bind.sync_engine
+    event.listen(sync_engine, "before_cursor_execute", _capture_for_update)
+    try:
+        # 1. POST /transactions/with-asset (new holding + cash + snapshot)
+        recorded_locks.clear()
+        created = await client.post(
+            f"{TX}/with-asset",
+            headers={"Idempotency-Key": "lock-order-create"},
+            json={
+                "asset_id": asset.id,
+                "account_id": account.id,
+                "transaction_type": "buy",
+                "quantity": "10",
+                "price_per_unit": "100",
+                "affects_cash_balance": True,
+                "executed_at": _ago(15).isoformat(),
+            },
+        )
+        assert created.status_code == 200, created.text
+        _assert_monotone_locks("POST /transactions/with-asset")
+        assert "portfolio_snapshot" in recorded_locks and "account" in recorded_locks
+        holding_id = created.json()["holding_id"]
+
+        # 2. POST /transactions (existing holding + cash + snapshot)
+        recorded_locks.clear()
+        buy2 = await _record(
+            client,
+            holding_id,
+            account.id,
+            "buy",
+            quantity="5",
+            affects_cash_balance=True,
+            days_ago=12,
+        )
+        _assert_monotone_locks("POST /transactions")
+        assert "portfolio_snapshot" in recorded_locks and "account" in recorded_locks
+
+        # 3. PUT /transactions/{id}
+        recorded_locks.clear()
+        edited = await client.put(
+            f"{TX}/{buy2['id']}",
+            json={"quantity": "6", "executed_at": _ago(13).isoformat()},
+        )
+        assert edited.status_code == 200, edited.text
+        _assert_monotone_locks("PUT /transactions/{id}")
+        assert "portfolio_snapshot" in recorded_locks and "account" in recorded_locks
+
+        # 4. PUT /holdings/{id}
+        recorded_locks.clear()
+        put_holding = await client.put(
+            f"{HOLDINGS}/{holding_id}", json={"quantity": 20, "avg_cost_basis": 100}
+        )
+        assert put_holding.status_code == 200, put_holding.text
+        _assert_monotone_locks("PUT /holdings/{id}")
+        assert "portfolio_snapshot" in recorded_locks and "account" in recorded_locks
+
+        # 5. DELETE /transactions/{id}
+        recorded_locks.clear()
+        deleted_tx = await client.delete(f"{TX}/{buy2['id']}")
+        assert deleted_tx.status_code == 200, deleted_tx.text
+        _assert_monotone_locks("DELETE /transactions/{id}")
+        assert "portfolio_snapshot" in recorded_locks and "account" in recorded_locks
+
+        # 6. DELETE /holdings/{id}
+        recorded_locks.clear()
+        deleted_holding = await client.delete(f"{HOLDINGS}/{holding_id}")
+        assert deleted_holding.status_code == 200, deleted_holding.text
+        _assert_monotone_locks("DELETE /holdings/{id}")
+        assert "portfolio_snapshot" in recorded_locks and "account" in recorded_locks
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _capture_for_update)
