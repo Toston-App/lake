@@ -10,19 +10,7 @@ from app.crud.base import CRUDBase
 from app.models.asset import Asset, AssetClass, Currency
 from app.models.holding import Holding
 from app.schemas.holding import HoldingCreate, HoldingUpdate
-
-
-def _convert_amount(
-    amount: Decimal,
-    from_currency: Currency,
-    to_currency: Currency,
-    usd_mxn_rate: Decimal,
-) -> Decimal:
-    if from_currency == to_currency:
-        return amount
-    if from_currency == Currency.USD:
-        return amount * usd_mxn_rate
-    return amount / usd_mxn_rate
+from app.services.ledger_math import MAX_QUANTITY, MAX_TOTAL, convert_amount
 
 
 class CRUDHolding(CRUDBase[Holding, HoldingCreate, HoldingUpdate]):
@@ -48,6 +36,7 @@ class CRUDHolding(CRUDBase[Holding, HoldingCreate, HoldingUpdate]):
         asset_currency: Currency,
         usd_mxn_rate: Decimal,
         commit: bool = True,
+        recalculate_account: bool = True,
     ) -> Holding:
         """Create a new holding for a user."""
         obj_in_data = {
@@ -62,18 +51,24 @@ class CRUDHolding(CRUDBase[Holding, HoldingCreate, HoldingUpdate]):
         obj_in_data["total_invested"] = (
             obj_in_data["quantity"] * obj_in_data["avg_cost_basis"]
         )
-        native_value = _convert_amount(
+        native_value = convert_amount(
             obj_in_data["total_invested"],
-            obj_in_data["cost_currency"],
-            asset_currency,
-            usd_mxn_rate,
+            from_currency=obj_in_data["cost_currency"],
+            to_currency=asset_currency,
+            usd_mxn_rate=usd_mxn_rate,
         )
         obj_in_data["current_value"] = native_value
-        obj_in_data["current_value_usd"] = _convert_amount(
-            native_value, asset_currency, Currency.USD, usd_mxn_rate
+        obj_in_data["current_value_usd"] = convert_amount(
+            native_value,
+            from_currency=asset_currency,
+            to_currency=Currency.USD,
+            usd_mxn_rate=usd_mxn_rate,
         )
-        obj_in_data["current_value_mxn"] = _convert_amount(
-            native_value, asset_currency, Currency.MXN, usd_mxn_rate
+        obj_in_data["current_value_mxn"] = convert_amount(
+            native_value,
+            from_currency=asset_currency,
+            to_currency=Currency.MXN,
+            usd_mxn_rate=usd_mxn_rate,
         )
         obj_in_data["unrealized_gain_loss"] = Decimal("0")
         obj_in_data["unrealized_gain_loss_pct"] = Decimal("0")
@@ -87,34 +82,45 @@ class CRUDHolding(CRUDBase[Holding, HoldingCreate, HoldingUpdate]):
         await db.refresh(db_obj)
 
         # Recalculate account total_investments
-        await crud.account.recalculate_total_investments(
-            db, account_id=db_obj.account_id, commit=commit
-        )
+        if recalculate_account:
+            await crud.account.recalculate_total_investments(
+                db, account_id=db_obj.account_id, commit=commit
+            )
 
         return db_obj
+
+    async def get_with_asset(
+        self,
+        db: AsyncSession,
+        *,
+        holding_id: int,
+        owner_id: int | None = None,
+        for_update: bool = False,
+    ) -> Holding | None:
+        query = (
+            select(self.model)
+            .options(selectinload(Holding.asset))
+            .filter(Holding.id == holding_id)
+        )
+        if owner_id is not None:
+            query = query.filter(Holding.owner_id == owner_id)
+        if for_update:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        result = await db.execute(query)
+        return result.scalars().first()
 
     async def get_for_update_by_owner(
         self, db: AsyncSession, *, holding_id: int, owner_id: int
     ) -> Holding | None:
         """Owner-scoped lookup that locks the position for a financial mutation."""
-        result = await db.execute(
-            select(self.model)
-            .options(selectinload(Holding.asset))
-            .filter(Holding.id == holding_id, Holding.owner_id == owner_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
+        return await self.get_with_asset(
+            db, holding_id=holding_id, owner_id=owner_id, for_update=True
         )
-        return result.scalars().first()
 
     async def get_by_id_and_owner(
         self, db: AsyncSession, *, holding_id: int, owner_id: int
     ) -> Holding | None:
-        result = await db.execute(
-            select(self.model)
-            .options(selectinload(Holding.asset))
-            .filter(Holding.id == holding_id, Holding.owner_id == owner_id)
-        )
-        return result.scalars().first()
+        return await self.get_with_asset(db, holding_id=holding_id, owner_id=owner_id)
 
     async def exists_by_owner_and_asset(
         self, db: AsyncSession, *, owner_id: int, asset_id: int
@@ -307,15 +313,16 @@ class CRUDHolding(CRUDBase[Holding, HoldingCreate, HoldingUpdate]):
         new_total_invested: Decimal,
         usd_mxn_rate: Decimal,
         commit: bool = True,
+        recalculate_account: bool = True,
     ) -> Holding:
         """Recalculate cost basis after a transaction."""
         if (
             not new_quantity.is_finite()
             or not new_total_invested.is_finite()
             or new_quantity < 0
-            or new_quantity > 1e15
+            or new_quantity > MAX_QUANTITY
             or new_total_invested < 0
-            or new_total_invested > 1e30
+            or new_total_invested > MAX_TOTAL
         ):
             raise ValueError("Unsafe holding value")
         old_quantity = holding.quantity
@@ -329,23 +336,23 @@ class CRUDHolding(CRUDBase[Holding, HoldingCreate, HoldingUpdate]):
                 holding.current_value_usd *= quantity_ratio
                 holding.current_value_mxn *= quantity_ratio
             else:
-                holding.current_value = _convert_amount(
+                holding.current_value = convert_amount(
                     new_total_invested,
-                    holding.cost_currency,
-                    holding.asset.currency,
-                    usd_mxn_rate,
+                    from_currency=holding.cost_currency,
+                    to_currency=holding.asset.currency,
+                    usd_mxn_rate=usd_mxn_rate,
                 )
-                holding.current_value_usd = _convert_amount(
+                holding.current_value_usd = convert_amount(
                     new_total_invested,
-                    holding.cost_currency,
-                    Currency.USD,
-                    usd_mxn_rate,
+                    from_currency=holding.cost_currency,
+                    to_currency=Currency.USD,
+                    usd_mxn_rate=usd_mxn_rate,
                 )
-                holding.current_value_mxn = _convert_amount(
+                holding.current_value_mxn = convert_amount(
                     new_total_invested,
-                    holding.cost_currency,
-                    Currency.MXN,
-                    usd_mxn_rate,
+                    from_currency=holding.cost_currency,
+                    to_currency=Currency.MXN,
+                    usd_mxn_rate=usd_mxn_rate,
                 )
 
             current_value_in_cost_currency = (
@@ -380,9 +387,10 @@ class CRUDHolding(CRUDBase[Holding, HoldingCreate, HoldingUpdate]):
         await db.refresh(holding)
 
         # Recalculate account total_investments
-        await crud.account.recalculate_total_investments(
-            db, account_id=holding.account_id, commit=commit
-        )
+        if recalculate_account:
+            await crud.account.recalculate_total_investments(
+                db, account_id=holding.account_id, commit=commit
+            )
 
         return holding
 

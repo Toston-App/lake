@@ -5,7 +5,16 @@ Investment transaction endpoints for the Investment Dashboard.
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import crud, models
@@ -15,12 +24,14 @@ from app.schemas.investment_transaction import (
     InvestmentTransaction,
     InvestmentTransactionCreate,
     InvestmentTransactionDeletionResponse,
+    InvestmentTransactionEdit,
     InvestmentTransactionWithAsset,
     TransactionWithAssetCreate,
     TransactionWithAssetResponse,
 )
 from app.services import investment_ledger as ledger
 from app.services import investments as investment_service
+from app.services import price_history
 from app.services.errors import ServiceError
 from app.utilities.investment_telemetry import (
     add_investment_context,
@@ -160,6 +171,7 @@ async def create_transaction_with_asset(
     idempotency_key: str = Header(
         ..., alias="Idempotency-Key", min_length=1, max_length=128
     ),
+    background_tasks: BackgroundTasks,
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
@@ -203,6 +215,10 @@ async def create_transaction_with_asset(
         holding_id=result.holding_id,
         transaction_id=result.transaction.id,
     )
+    if result.holding_created:
+        price_history.schedule_new_asset_sync(
+            result.asset_id, background_tasks=background_tasks
+        )
     complete_investment_event(
         request,
         asset_created=result.asset_created,
@@ -230,18 +246,16 @@ async def get_transaction(
     """
     add_investment_context(request, transaction_id=transaction_id)
     with investment_stage(request, "database_query"):
-        if crud.user.is_superuser(current_user):
-            transaction = await crud.investment_transaction.get(db, id=transaction_id)
-        else:
-            transaction = await crud.investment_transaction.get_by_id_and_owner(
-                db, transaction_id=transaction_id, owner_id=current_user.id
-            )
+        owner_id = None if crud.user.is_superuser(current_user) else current_user.id
+        transaction = await crud.investment_transaction.get_with_asset(
+            db, transaction_id=transaction_id, owner_id=owner_id
+        )
     if not transaction:
         fail_investment_event(request, reason="transaction_not_found")
         raise HTTPException(status_code=404, detail="Transaction not found")
 
-    holding = await crud.holding.get(db, id=transaction.holding_id)
-    asset = await crud.asset.get(db, id=holding.asset_id) if holding else None
+    holding = transaction.holding
+    asset = holding.asset if holding else None
 
     add_investment_context(
         request,
@@ -252,25 +266,47 @@ async def get_transaction(
         transaction_type=transaction.transaction_type,
     )
     complete_investment_event(request)
-    return InvestmentTransactionWithAsset(
-        id=transaction.id,
-        owner_id=transaction.owner_id,
-        account_id=transaction.account_id,
+    return investment_service.transaction_with_asset(transaction)
+
+
+@router.put("/{transaction_id}", response_model=InvestmentTransaction)
+async def update_transaction(
+    *,
+    request: Request,
+    db: AsyncSession = Depends(deps.async_get_db),
+    transaction_id: int = Path(..., ge=1),
+    changes: InvestmentTransactionEdit,
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    Correct a transaction's quantity, price, fees, date, notes or cash effect.
+
+    The holding is rebuilt by replaying its transactions in date order, so the
+    edit is refused (400) when a sale would then exceed the units held at its
+    date. Cash moved by the old version is given back and the new one applied.
+    """
+    add_investment_context(request, transaction_id=transaction_id)
+    try:
+        transaction = await ledger.update_transaction(
+            db,
+            current_user,
+            transaction_id,
+            changes,
+            stage=lambda name: investment_stage(request, name),
+        )
+    except ServiceError as exc:
+        fail_investment_event(
+            request, reason=exc.reason, stage=getattr(exc, "stage", None)
+        )
+        raise
+    add_investment_context(
+        request,
         holding_id=transaction.holding_id,
+        account_id=transaction.account_id,
         transaction_type=transaction.transaction_type,
-        quantity=transaction.quantity,
-        price_per_unit=transaction.price_per_unit,
-        currency=transaction.currency,
-        total_amount=transaction.total_amount,
-        fees=transaction.fees,
-        affects_cash_balance=transaction.affects_cash_balance,
-        exchange_rate_to_usd=transaction.exchange_rate_to_usd,
-        exchange_rate_to_mxn=transaction.exchange_rate_to_mxn,
-        notes=transaction.notes,
-        executed_at=transaction.executed_at,
-        symbol=asset.symbol if asset else None,
-        asset_name=asset.name if asset else None,
     )
+    complete_investment_event(request)
+    return transaction
 
 
 @router.delete(
@@ -284,27 +320,29 @@ async def delete_transaction(
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
-    Investment transactions are immutable. Record a correcting transaction instead.
+    Delete a transaction and rebuild its holding from the remaining ones.
+
+    Refused (400) when a later sale depends on the deleted units. Cash the
+    transaction moved is given back.
     """
     add_investment_context(request, transaction_id=transaction_id)
-    with investment_stage(request, "database_query"):
-        if crud.user.is_superuser(current_user):
-            transaction = await crud.investment_transaction.get(db, id=transaction_id)
-        else:
-            transaction = await crud.investment_transaction.get_by_id_and_owner(
-                db, transaction_id=transaction_id, owner_id=current_user.id
-            )
-    if not transaction:
-        fail_investment_event(request, reason="transaction_not_found")
-        raise HTTPException(status_code=404, detail="Transaction not found")
-
-    fail_investment_event(
-        request, reason="transaction_immutable", stage="immutability_check"
+    try:
+        transaction = await ledger.delete_transaction(
+            db,
+            current_user,
+            transaction_id,
+            stage=lambda name: investment_stage(request, name),
+        )
+    except ServiceError as exc:
+        fail_investment_event(
+            request, reason=exc.reason, stage=getattr(exc, "stage", None)
+        )
+        raise
+    add_investment_context(
+        request,
+        holding_id=transaction.holding_id,
+        account_id=transaction.account_id,
+        transaction_type=transaction.transaction_type,
     )
-    raise HTTPException(
-        status_code=409,
-        detail=(
-            "Investment transactions are immutable because deleting one would corrupt "
-            "the holding cost basis. Record a correcting transaction instead."
-        ),
-    )
+    complete_investment_event(request)
+    return InvestmentTransactionDeletionResponse(message="Transaction deleted")

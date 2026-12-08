@@ -120,6 +120,11 @@ class Settings(BaseSettings):
     # on any paid tier (see require_investments_access) and to superusers.
     INVESTMENTS_ENABLED: bool = False
 
+    # Portfolio snapshot worker
+    PORTFOLIO_SNAPSHOT_INTERVAL_SECONDS: int = 3600
+    PORTFOLIO_SNAPSHOT_PRICE_MAX_AGE_MINUTES: int = 60
+    PORTFOLIO_SNAPSHOT_TIMEZONE: str = "America/Mexico_City"
+
     SEED_DATABASE: bool = False
 
     # Recurring detection (POST /recurring/detect). Free users get one scan

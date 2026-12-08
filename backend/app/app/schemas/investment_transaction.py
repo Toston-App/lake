@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, root_validator, validator
 
-from app.models.asset import Currency
+from app.models.asset import Currency, Market
 from app.models.investment_transaction import TransactionType
 from app.schemas.asset import ExternalAssetProvider
 
@@ -115,6 +115,54 @@ class InvestmentTransactionUpdate(InvestmentTransactionBase):
     updated_at: datetime | None = None
 
 
+class InvestmentTransactionEdit(BaseModel):
+    """Correctable fields of a recorded transaction; omitted fields stay as they are.
+
+    The type, holding, account, currency and exchange rates can't change: record
+    a new transaction (and delete this one) instead.
+    """
+
+    quantity: Decimal | None = None
+    price_per_unit: Decimal | None = None
+    fees: Decimal | None = None
+    executed_at: datetime | None = None
+    notes: str | None = None
+    affects_cash_balance: bool | None = None
+
+    @validator("quantity", "price_per_unit", "fees")
+    def amounts_must_be_finite(cls, v):
+        if v is None:
+            return v
+        if not v.is_finite():
+            raise ValueError("Value must be finite")
+        if v < 0 or v > Decimal("1e15"):
+            raise ValueError("Value must be between 0 and 1e15")
+        return round(v, 6)
+
+    @validator("quantity")
+    def quantity_must_be_positive(cls, v):
+        if v is not None and v <= 0:
+            raise ValueError("Quantity must be greater than 0")
+        return v
+
+    @validator("executed_at", pre=True)
+    def parse_executed_at(cls, v):
+        if isinstance(v, str):
+            v = datetime.fromisoformat(v.replace("Z", "+00:00"))
+        if isinstance(v, datetime) and (v.tzinfo is None or v.utcoffset() is None):
+            raise ValueError("executed_at must include a timezone")
+        return v
+
+    @validator("notes")
+    def limit_notes(cls, v):
+        if v is not None and len(v) > 2000:
+            raise ValueError("Notes must be at most 2000 characters")
+        return v
+
+    class Config:
+        extra = "forbid"
+
+
 # Properties shared by models stored in DB
 class InvestmentTransactionInDBBase(InvestmentTransactionBase):
     id: int
@@ -125,6 +173,7 @@ class InvestmentTransactionInDBBase(InvestmentTransactionBase):
     quantity: Decimal
     price_per_unit: Decimal
     total_amount: Decimal
+    is_opening: bool = False
     executed_at: datetime
 
     class Config:
@@ -146,6 +195,7 @@ class InvestmentTransactionInDB(InvestmentTransactionInDBBase):
 class InvestmentTransactionWithAsset(InvestmentTransaction):
     symbol: str | None = None
     asset_name: str | None = None
+    market: Market | None = None
 
 
 class InvestmentTransactionDeletionResponse(BaseModel):

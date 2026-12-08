@@ -28,12 +28,14 @@ EXPECTED_OPERATIONS = {
     "list_holdings",
     "create_holding",
     "get_holding",
+    "get_holding_history",
     "update_holding",
     "delete_holding",
     "list_transactions",
     "create_transaction",
     "create_transaction_with_asset",
     "get_transaction",
+    "update_transaction",
     "delete_transaction",
     "get_portfolio_summary",
     "get_allocation_by_class",
@@ -43,6 +45,7 @@ EXPECTED_OPERATIONS = {
     "get_allocation_by_country",
     "get_allocation_by_account",
     "get_top_holdings",
+    "get_portfolio_performance",
 }
 
 
@@ -86,7 +89,7 @@ def make_middleware(sample_rate=0.0):
 
 def test_operation_inventory_covers_all_routes():
     assert set(_RESOURCE_BY_OPERATION) == EXPECTED_OPERATIONS
-    assert len(_RESOURCE_BY_OPERATION) == 28
+    assert len(_RESOURCE_BY_OPERATION) == 31
 
 
 def test_helpers_merge_context_stages_results_and_redact_values():

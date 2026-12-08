@@ -96,6 +96,11 @@ class InvestmentTransaction(Base):
     affects_cash_balance: bool = Column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # Server-owned marker for synthetic opening transfer_in rows created to
+    # back a holding's starting position (never writable via client payloads).
+    is_opening: bool = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
     # Exchange rate at time of transaction (for multi-currency tracking)
     exchange_rate_to_usd: Decimal = Column(Numeric(20, 12), nullable=True)

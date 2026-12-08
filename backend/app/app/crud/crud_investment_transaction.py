@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +12,7 @@ from app.schemas.investment_transaction import (
     InvestmentTransactionCreate,
     InvestmentTransactionUpdate,
 )
+from app.services.ledger_math import compute_total_amount
 
 
 class CRUDInvestmentTransaction(
@@ -24,16 +26,73 @@ class CRUDInvestmentTransaction(
             selectinload(InvestmentTransaction.holding).selectinload(Holding.asset)
         )
 
+    async def get_with_asset(
+        self,
+        db: AsyncSession,
+        *,
+        transaction_id: int,
+        owner_id: int | None = None,
+        populate_existing: bool = False,
+    ) -> InvestmentTransaction | None:
+        query = self._with_asset(select(self.model)).filter(
+            InvestmentTransaction.id == transaction_id
+        )
+        if owner_id is not None:
+            query = query.filter(InvestmentTransaction.owner_id == owner_id)
+        if populate_existing:
+            query = query.execution_options(populate_existing=True)
+        result = await db.execute(query)
+        return result.scalars().first()
+
+    async def get_all_by_holding(
+        self,
+        db: AsyncSession,
+        *,
+        holding_id: int,
+        owner_id: int,
+        populate_existing: bool = False,
+    ) -> list[InvestmentTransaction]:
+        query = select(self.model).where(
+            InvestmentTransaction.holding_id == holding_id,
+            InvestmentTransaction.owner_id == owner_id,
+        )
+        if populate_existing:
+            query = query.execution_options(populate_existing=True)
+        result = await db.execute(query)
+        return list(result.scalars().all())
+
+    async def get_all_by_holdings(
+        self,
+        db: AsyncSession,
+        *,
+        holding_ids: Sequence[int],
+        owner_id: int,
+    ) -> dict[int, list[InvestmentTransaction]]:
+        if not holding_ids:
+            return {}
+        rows = (
+            (
+                await db.execute(
+                    select(self.model).where(
+                        InvestmentTransaction.holding_id.in_(holding_ids),
+                        InvestmentTransaction.owner_id == owner_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_holding: dict[int, list[InvestmentTransaction]] = {}
+        for tx in rows:
+            by_holding.setdefault(tx.holding_id, []).append(tx)
+        return by_holding
+
     async def get_by_id_and_owner(
         self, db: AsyncSession, *, transaction_id: int, owner_id: int
     ) -> InvestmentTransaction | None:
-        result = await db.execute(
-            self._with_asset(select(self.model)).filter(
-                InvestmentTransaction.id == transaction_id,
-                InvestmentTransaction.owner_id == owner_id,
-            )
+        return await self.get_with_asset(
+            db, transaction_id=transaction_id, owner_id=owner_id
         )
-        return result.scalars().first()
 
     async def get_by_idempotency_key(
         self, db: AsyncSession, *, owner_id: int, idempotency_key: str
@@ -54,6 +113,7 @@ class CRUDInvestmentTransaction(
         owner_id: int,
         idempotency_key: str,
         request_fingerprint: str,
+        is_opening: bool = False,
         commit: bool = True,
     ) -> InvestmentTransaction:
         """Create a new investment transaction."""
@@ -62,11 +122,12 @@ class CRUDInvestmentTransaction(
 
         # BUY total_amount is gross acquisition cost; fees are added to holding cost
         # basis. SELL total_amount is net realized proceeds after disposal fees.
-        gross_amount = obj_in_data["quantity"] * obj_in_data["price_per_unit"]
-        if obj_in_data["transaction_type"] == TransactionType.SELL:
-            obj_in_data["total_amount"] = gross_amount - obj_in_data["fees"]
-        else:
-            obj_in_data["total_amount"] = gross_amount
+        obj_in_data["total_amount"] = compute_total_amount(
+            obj_in_data["transaction_type"],
+            obj_in_data["quantity"],
+            obj_in_data["price_per_unit"],
+            obj_in_data["fees"],
+        )
 
         # Ensure executed_at is a datetime object
         if isinstance(obj_in_data.get("executed_at"), str):
@@ -79,6 +140,7 @@ class CRUDInvestmentTransaction(
             owner_id=owner_id,
             idempotency_key=idempotency_key,
             request_fingerprint=request_fingerprint,
+            is_opening=is_opening,
         )
         db.add(db_obj)
         if commit:
@@ -101,7 +163,8 @@ class CRUDInvestmentTransaction(
             self._with_asset(select(self.model))
             .filter(InvestmentTransaction.owner_id == owner_id)
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
@@ -125,7 +188,8 @@ class CRUDInvestmentTransaction(
                 InvestmentTransaction.owner_id == owner_id,
             )
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
@@ -149,7 +213,8 @@ class CRUDInvestmentTransaction(
                 InvestmentTransaction.owner_id == owner_id,
             )
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
@@ -173,7 +238,8 @@ class CRUDInvestmentTransaction(
                 InvestmentTransaction.transaction_type == transaction_type,
             )
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
@@ -199,7 +265,8 @@ class CRUDInvestmentTransaction(
                 InvestmentTransaction.executed_at <= end_date,
             )
             .order_by(
-                InvestmentTransaction.executed_at.desc(), InvestmentTransaction.id.desc()
+                InvestmentTransaction.executed_at.desc(),
+                InvestmentTransaction.id.desc(),
             )
             .offset(skip)
             .limit(limit)
