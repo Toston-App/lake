@@ -101,9 +101,14 @@ def combined_invested(
     return (total_invested_usd * usd_mxn_rate) + total_invested_mxn
 
 
+def portfolio_now() -> datetime:
+    """Current time in PORTFOLIO_SNAPSHOT_TIMEZONE."""
+    return datetime.now(ZoneInfo(settings.PORTFOLIO_SNAPSHOT_TIMEZONE))
+
+
 def portfolio_today() -> date:
     """Calendar date in PORTFOLIO_SNAPSHOT_TIMEZONE; the key for snapshot rows."""
-    return datetime.now(ZoneInfo(settings.PORTFOLIO_SNAPSHOT_TIMEZONE)).date()
+    return portfolio_now().date()
 
 
 async def snapshot_owner(

@@ -379,3 +379,65 @@ async def test_worker_writes_snapshot(
     assert rows[0].usd_mxn_rate == RATE
     assert [p.holding_id for p in rows[0].positions] == [holding.id]
     assert fetch.await_count >= 1
+
+
+async def test_worker_history_sync_retries_before_settlement_and_cools_down_after(
+    db_session: AsyncSession,
+    test_user,
+    enable_investments,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.core.config import settings
+    from app.services.yahoo_finance import YahooFinanceService
+
+    tz = ZoneInfo(settings.PORTFOLIO_SNAPSHOT_TIMEZONE)
+    portfolio_snapshot_worker.reset_history_sync_tracker()
+    await _single_holding(db_session, test_user, "COOLDN")
+
+    # Tuesday Dec 8 at 00:05 AM: previous weekday is Dec 7, not yet published.
+    current_time = datetime(2026, 12, 8, 0, 5, tzinfo=tz)
+    monkeypatch.setattr(
+        portfolio_snapshot_worker, "portfolio_now", lambda: current_time
+    )
+    monkeypatch.setattr(
+        portfolio_snapshot_worker, "async_session", _fake_session_factory(db_session)
+    )
+    fetch = AsyncMock(return_value=[(date(2026, 12, 4), Decimal("100"))])
+    monkeypatch.setattr(YahooFinanceService, "get_daily_closes", fetch)
+
+    await portfolio_snapshot_worker.sync_price_history()
+    assert fetch.await_count == 2  # asset + USD/MXN
+
+    # Still before settlement hour (01:05 AM): Dec 7 still missing, so it retries!
+    current_time = datetime(2026, 12, 8, 1, 5, tzinfo=tz)
+    fetch.reset_mock()
+    fetch.return_value = [
+        (date(2026, 12, 4), Decimal("100")),
+        (date(2026, 12, 7), Decimal("102")),
+    ]
+    await portfolio_snapshot_worker.sync_price_history()
+    assert fetch.await_count == 2
+
+    # Dec 7 is now stored -> marked settled -> third tick skips Yahoo completely.
+    current_time = datetime(2026, 12, 8, 2, 5, tzinfo=tz)
+    fetch.reset_mock()
+    await portfolio_snapshot_worker.sync_price_history()
+    fetch.assert_not_awaited()
+
+    # Next day (Wednesday Dec 9) after settlement hour (07:00 AM) on a market
+    # holiday (Dec 8 never published): runs once, then cools down for the day.
+    current_time = datetime(2026, 12, 9, 7, 0, tzinfo=tz)
+    fetch.reset_mock()
+    fetch.return_value = [(date(2026, 12, 7), Decimal("102"))]
+    await portfolio_snapshot_worker.sync_price_history()
+    assert fetch.await_count == 2
+
+    current_time = datetime(2026, 12, 9, 8, 0, tzinfo=tz)
+    fetch.reset_mock()
+    await portfolio_snapshot_worker.sync_price_history()
+    fetch.assert_not_awaited()
+
+    portfolio_snapshot_worker.reset_history_sync_tracker()

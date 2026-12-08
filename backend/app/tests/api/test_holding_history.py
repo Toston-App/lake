@@ -236,6 +236,32 @@ async def test_sync_new_asset_stores_history(db_session: AsyncSession, monkeypat
     ]
 
 
+async def test_sync_new_asset_catches_session_lookup_errors(monkeypatch, caplog):
+    def _broken_session():
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr(price_history, "async_session", _broken_session)
+
+    await price_history.sync_new_asset(123, today=date(2026, 12, 7))
+    assert "Price history sync failed for new asset 123" in caplog.text
+
+
+async def test_schedule_new_asset_sync_logs_detached_task_errors(monkeypatch, caplog):
+    import asyncio
+
+    monkeypatch.setattr(
+        price_history,
+        "sync_new_asset",
+        AsyncMock(side_effect=RuntimeError("boom")),
+    )
+
+    price_history.schedule_new_asset_sync(456, today=date(2026, 12, 7))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not price_history._background_tasks
+    assert "Background price history sync task failed" in caplog.text
+
+
 class _SessionContext:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session

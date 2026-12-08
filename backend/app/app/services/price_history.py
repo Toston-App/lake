@@ -8,21 +8,30 @@ assets Yahoo prices (BMV, NYSE, NASDAQ) have history.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Date, bindparam, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import crud
 from app.db.session import async_session
-from app.models.asset import Asset, Market
+from app.models.asset import Asset, Currency, Market
 from app.models.price_history import AssetDailyClose, UsdMxnDailyRate
+from app.services.portfolio_snapshot import portfolio_today
 from app.services.yahoo_finance import YahooFinanceService
 
+if TYPE_CHECKING:
+    from fastapi import BackgroundTasks
+
 logger = logging.getLogger(__name__)
+_background_tasks: set[asyncio.Task[Any]] = set()
 
 HISTORY_MARKETS = frozenset({Market.BMV, Market.NYSE, Market.NASDAQ})
 USD_MXN_TICKER = "MXN=X"
@@ -86,10 +95,39 @@ async def _detect_retroactive_rescaling(
     return False
 
 
-async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> int:
-    """Store the asset's missing settled closes. Returns how many rows were written."""
+@dataclass(frozen=True)
+class SyncOutcome:
+    """Result of syncing a daily history series up to ``today``."""
+
+    written: int
+    settled: bool
+
+
+async def _fetch_settled_closes(
+    ticker: str, *, start: date | None, today: date
+) -> list[tuple[date, Decimal]]:
+    return [
+        (day, close)
+        for day, close in await YahooFinanceService.get_daily_closes(
+            ticker, start=start
+        )
+        if day < today
+    ]
+
+
+def _is_settled(
+    last_day: date | None, rows: Sequence[tuple[date, Decimal]], today: date
+) -> bool:
+    latest_day = max((day for day, _ in rows), default=None)
+    if last_day is not None and (latest_day is None or last_day > latest_day):
+        latest_day = last_day
+    return latest_day is not None and latest_day >= _previous_weekday(today)
+
+
+async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> SyncOutcome:
+    """Store the asset's missing settled closes."""
     if asset.market not in HISTORY_MARKETS:
-        return 0
+        return SyncOutcome(written=0, settled=True)
     last_day = (
         await db.execute(
             select(func.max(AssetDailyClose.day)).where(
@@ -99,32 +137,18 @@ async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> int:
     ).scalar_one()
     start = _fetch_start(last_day, today)
     if start == today:
-        return 0
+        return SyncOutcome(written=0, settled=True)
 
     ticker = YahooFinanceService.get_yahoo_ticker(asset.symbol, asset.market)
-    closes = [
-        (day, close)
-        for day, close in await YahooFinanceService.get_daily_closes(
-            ticker, start=start
-        )
-        if day < today
-    ]
-    if (
-        start is not None
-        and last_day is not None
-        and await _detect_retroactive_rescaling(db, asset.id, last_day, closes)
+    closes = await _fetch_settled_closes(ticker, start=start, today=today)
+    if last_day is not None and await _detect_retroactive_rescaling(
+        db, asset.id, last_day, closes
     ):
         logger.info(
             "Detected split/rescaling in %s closes; resyncing full history",
             asset.symbol,
         )
-        closes = [
-            (day, close)
-            for day, close in await YahooFinanceService.get_daily_closes(
-                ticker, start=None
-            )
-            if day < today
-        ]
+        closes = await _fetch_settled_closes(ticker, start=None, today=today)
 
     for batch in _batches(closes):
         stmt = insert(AssetDailyClose).values(
@@ -147,23 +171,19 @@ async def sync_asset(db: AsyncSession, asset: Asset, *, today: date) -> int:
                 },
             )
         )
-    return len(closes)
+    return SyncOutcome(
+        written=len(closes), settled=_is_settled(last_day, closes, today)
+    )
 
 
-async def sync_usd_mxn(db: AsyncSession, *, today: date) -> int:
-    """Store the missing settled USD/MXN closes. Returns how many rows were written."""
+async def sync_usd_mxn(db: AsyncSession, *, today: date) -> SyncOutcome:
+    """Store the missing settled USD/MXN closes."""
     last_day = (await db.execute(select(func.max(UsdMxnDailyRate.day)))).scalar_one()
     start = _fetch_start(last_day, today)
     if start == today:
-        return 0
+        return SyncOutcome(written=0, settled=True)
 
-    rates = [
-        (day, rate)
-        for day, rate in await YahooFinanceService.get_daily_closes(
-            USD_MXN_TICKER, start=start
-        )
-        if day < today
-    ]
+    rates = await _fetch_settled_closes(USD_MXN_TICKER, start=start, today=today)
     for batch in _batches(rates):
         stmt = insert(UsdMxnDailyRate).values(
             [{"day": day, "rate": rate} for day, rate in batch]
@@ -174,7 +194,43 @@ async def sync_usd_mxn(db: AsyncSession, *, today: date) -> int:
                 set_={"rate": stmt.excluded.rate},
             )
         )
-    return len(rates)
+    return SyncOutcome(written=len(rates), settled=_is_settled(last_day, rates, today))
+
+
+_DAILY_CLOSES_ON = text(
+    """
+    SELECT t.idx, c.close, c.currency
+    FROM unnest(CAST(:days AS date[])) WITH ORDINALITY AS t(day, idx)
+    JOIN LATERAL (
+        SELECT close, currency FROM asset_daily_close
+        WHERE asset_id = :asset_id
+          AND day <= t.day
+          AND day >= t.day - CAST(:max_age_days AS integer)
+        ORDER BY day DESC
+        LIMIT 1
+    ) c ON true
+    """
+).bindparams(bindparam("days", type_=ARRAY(Date)))
+
+
+async def daily_closes_on(
+    db: AsyncSession, asset_id: int, days: Sequence[date]
+) -> dict[int, tuple[Decimal, Currency]]:
+    """The asset's last split-adjusted daily close on or before each day, keyed by index."""
+    if not days:
+        return {}
+    rows = await db.execute(
+        _DAILY_CLOSES_ON,
+        {
+            "days": list(days),
+            "asset_id": asset_id,
+            "max_age_days": FILL_LOOKBACK.days,
+        },
+    )
+    return {
+        int(idx) - 1: (Decimal(close), Currency(currency))
+        for idx, close, currency in rows.all()
+    }
 
 
 async def closes_by_asset(
@@ -199,16 +255,44 @@ async def sync_new_asset(asset_id: int, *, today: date) -> None:
     Runs after the response with its own session; a failure is left for the
     worker to retry.
     """
-    async with async_session() as db:
-        asset = await crud.asset.get(db, id=asset_id)
-        if asset is None:
-            return
-        try:
+    try:
+        async with async_session() as db:
+            asset = await crud.asset.get(db, id=asset_id)
+            if asset is None:
+                return
             await sync_asset(db, asset, today=today)
             await sync_usd_mxn(db, today=today)
             await db.commit()
-        except Exception:
-            logger.exception("Price history sync failed for new asset %s", asset_id)
+    except Exception:
+        logger.exception("Price history sync failed for new asset %s", asset_id)
+
+
+def _on_sync_task_done(task: asyncio.Task[Any]) -> None:
+    _background_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(
+            "Background price history sync task failed",
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
+
+
+def schedule_new_asset_sync(
+    asset_id: int,
+    *,
+    today: date | None = None,
+    background_tasks: BackgroundTasks | None = None,
+) -> None:
+    """Schedule a background history sync for a newly held asset."""
+    sync_day = today if today is not None else portfolio_today()
+    if background_tasks is not None:
+        background_tasks.add_task(sync_new_asset, asset_id, today=sync_day)
+        return
+    task = asyncio.create_task(sync_new_asset(asset_id, today=sync_day))
+    _background_tasks.add(task)
+    task.add_done_callback(_on_sync_task_done)
 
 
 def thin_closes(
