@@ -24,7 +24,10 @@ from app.schemas.portfolio import (
     AllocationByMarket,
     AllocationByType,
     AllocationItem,
+    PerformanceAnalytics,
+    PerformanceContributor,
     PerformanceDataPoint,
+    PerformanceDayStat,
     PerformancePeriod,
     PortfolioPerformance,
     PortfolioSummary,
@@ -34,6 +37,8 @@ from app.schemas.portfolio import (
 from app.services import investments as investment_service
 from app.services.estimated_history import estimated_history
 from app.services.portfolio_performance import (
+    DayPerformance,
+    PerformanceResult,
     SplitEvent,
     Valuation,
     compute_performance,
@@ -54,6 +59,77 @@ from app.utilities.investment_telemetry import (
 
 router = APIRouter()
 ZERO = investment_service.ZERO
+MAX_CONTRIBUTORS = 5
+
+
+def _round2(value: Decimal) -> float:
+    """Round to 2 decimals and normalize negative zero to 0.0."""
+    rounded = float(round(value, 2))
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _round2_opt(value: Decimal | None) -> float | None:
+    return None if value is None else _round2(value)
+
+
+def _day_stat(day_perf: DayPerformance | None) -> PerformanceDayStat | None:
+    if day_perf is None:
+        return None
+    return PerformanceDayStat(
+        date=day_perf.day,
+        gain=_round2(day_perf.gain),
+        return_pct=_round2(day_perf.return_pct),
+    )
+
+
+def _build_contributors(
+    result: PerformanceResult, holdings: list[models.Holding]
+) -> tuple[list[PerformanceContributor], list[PerformanceContributor]]:
+    holdings_by_id = {h.id: h for h in holdings}
+    by_asset: dict[int, dict[str, Any]] = {}
+
+    for holding_id, gain in result.holding_gains.items():
+        holding = holdings_by_id.get(holding_id)
+        if holding is None or holding.asset is None:
+            continue
+        asset = holding.asset
+        ret_pct = result.holding_returns_pct.get(holding_id, ZERO)
+        entry = by_asset.get(asset.id)
+        if entry is None:
+            by_asset[asset.id] = {
+                "symbol": asset.symbol,
+                "name": asset.name,
+                "gain": gain,
+                "parts": [(gain, ret_pct)],
+            }
+        else:
+            entry["gain"] += gain
+            entry["parts"].append((gain, ret_pct))
+
+    gainers: list[PerformanceContributor] = []
+    losers: list[PerformanceContributor] = []
+    for entry in by_asset.values():
+        rounded_gain = _round2(entry["gain"])
+        if rounded_gain == 0.0:
+            continue
+        same_sign = [
+            part for part in entry["parts"] if (part[0] > 0) == (rounded_gain > 0)
+        ]
+        dominant = max(same_sign or entry["parts"], key=lambda part: abs(part[0]))
+        contributor = PerformanceContributor(
+            symbol=entry["symbol"],
+            name=entry["name"],
+            gain_loss=rounded_gain,
+            return_pct=_round2(dominant[1]),
+        )
+        if rounded_gain > 0:
+            gainers.append(contributor)
+        else:
+            losers.append(contributor)
+
+    gainers.sort(key=lambda c: c.gain_loss, reverse=True)
+    losers.sort(key=lambda c: c.gain_loss)
+    return gainers[:MAX_CONTRIBUTORS], losers[:MAX_CONTRIBUTORS]
 
 
 async def _trusted_usd_mxn_rate() -> Decimal:
@@ -612,10 +688,10 @@ def _data_point(
     gain_loss_pct = gain_loss / invested * 100 if invested > 0 else ZERO
     return PerformanceDataPoint(
         date=day,
-        value=round(value, 2),
-        invested=round(invested, 2),
-        gain_loss=round(gain_loss, 2),
-        gain_loss_pct=round(gain_loss_pct, 2),
+        value=_round2(value),
+        invested=_round2(invested),
+        gain_loss=_round2(gain_loss),
+        gain_loss_pct=_round2(gain_loss_pct),
         estimated=estimated,
     )
 
@@ -674,6 +750,7 @@ async def get_portfolio_performance(
         _live_valuation(compute_portfolio_totals(holdings, rate), rate, currency, today)
     ]
     result = compute_performance(valuations, splits)
+    top_gainers, top_losers = _build_contributors(result, holdings)
     complete_investment_stage(request, "aggregation")
 
     # Days before the first valuation are drawn from price history.
@@ -697,17 +774,37 @@ async def get_portfolio_performance(
         holdings_count=len(holdings),
     )
     first, last = valuations[0], valuations[-1]
+    analytics = PerformanceAnalytics(
+        annualized_return=_round2_opt(result.annualized_return),
+        volatility_pct=_round2_opt(result.volatility_pct),
+        max_drawdown_pct=_round2_opt(result.max_drawdown_pct),
+        max_drawdown_peak_date=result.max_drawdown_peak_date,
+        max_drawdown_trough_date=result.max_drawdown_trough_date,
+        period_high=_round2_opt(result.period_high),
+        period_high_date=result.period_high_date,
+        period_low=_round2_opt(result.period_low),
+        period_low_date=result.period_low_date,
+        best_day=_day_stat(result.best_day),
+        worst_day=_day_stat(result.worst_day),
+        positive_days=result.positive_days,
+        negative_days=result.negative_days,
+        flat_days=result.flat_days,
+        real_points_count=len(valuations),
+        top_gainers=top_gainers,
+        top_losers=top_losers,
+    )
     return PortfolioPerformance(
         period=period,
         currency=currency,
         start_date=first.day,
         end_date=last.day,
-        start_value=round(first.value, 2),
-        end_value=round(last.value, 2),
-        net_contributions=round(result.net_contributions, 2),
-        absolute_return=round(result.absolute_return, 2),
-        percentage_return=round(result.percentage_return, 2),
-        money_weighted_return=round(result.money_weighted_return, 2),
+        start_value=_round2(first.value),
+        end_value=_round2(last.value),
+        net_contributions=_round2(result.net_contributions),
+        absolute_return=_round2(result.absolute_return),
+        percentage_return=_round2(result.percentage_return),
+        money_weighted_return=_round2(result.money_weighted_return),
         estimated_excluded_holdings=estimate.excluded_holdings,
+        analytics=analytics,
         data_points=data_points,
     )

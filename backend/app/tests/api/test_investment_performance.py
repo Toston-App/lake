@@ -123,6 +123,9 @@ async def test_empty_portfolio(
     assert data["percentage_return"] == 0
     assert data["money_weighted_return"] == 0
     assert data["net_contributions"] == 0
+    assert data["analytics"]["real_points_count"] == 1
+    assert data["analytics"]["top_gainers"] == []
+    assert data["analytics"]["top_losers"] == []
 
 
 async def test_live_point_matches_summary(
@@ -194,6 +197,43 @@ async def test_market_gain_end_to_end(
     assert data["absolute_return"] == pytest.approx(100)
     assert data["percentage_return"] == pytest.approx(10)
     assert data["net_contributions"] == pytest.approx(0)
+    analytics = data["analytics"]
+    assert analytics["real_points_count"] == 2
+    assert analytics["positive_days"] == 1
+    assert analytics["negative_days"] == 0
+    assert analytics["period_high"] == pytest.approx(1100)
+    assert analytics["period_low"] == pytest.approx(1000)
+    assert analytics["best_day"]["gain"] == pytest.approx(100)
+    assert analytics["worst_day"] is None
+    assert len(analytics["top_gainers"]) == 1
+    assert analytics["top_gainers"][0]["symbol"] == "PERF"
+    assert analytics["top_gainers"][0]["gain_loss"] == pytest.approx(100)
+    assert analytics["top_losers"] == []
+
+
+async def test_contributors_separate_gainers_and_losers(
+    client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
+):
+    stock, crypto = await _portfolio(db_session, test_user)
+    # Earlier snapshot: stock was $80 (now $100 -> +$20), crypto was $350 (now $300 -> -$50)
+    await _snapshot(
+        db_session,
+        test_user,
+        days_ago=2,
+        value_usd=Decimal("430"),
+        positions=[
+            (stock.id, Decimal("1"), Decimal("80")),
+            (crypto.id, Decimal("1"), Decimal("350")),
+        ],
+    )
+
+    data = (await client.get(f"{PREFIX}/performance")).json()
+    assert data["absolute_return"] == pytest.approx(-30)
+    analytics = data["analytics"]
+    assert [c["symbol"] for c in analytics["top_gainers"]] == ["PORT"]
+    assert analytics["top_gainers"][0]["gain_loss"] == pytest.approx(20)
+    assert [c["symbol"] for c in analytics["top_losers"]] == ["BTC"]
+    assert analytics["top_losers"][0]["gain_loss"] == pytest.approx(-50)
 
 
 async def test_split_end_to_end(

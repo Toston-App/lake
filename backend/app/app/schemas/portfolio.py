@@ -2,7 +2,7 @@ import datetime as dt
 from datetime import datetime
 from enum import Enum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.models.asset import AssetClass, AssetType, Currency
 
@@ -139,6 +139,45 @@ class PerformanceDataPoint(BaseModel):
     estimated: bool = False
 
 
+class PerformanceDayStat(BaseModel):
+    """Best or worst single-step market move in the period."""
+
+    date: dt.date
+    gain: float
+    return_pct: float
+
+
+class PerformanceContributor(BaseModel):
+    """Asset-level contribution to the period's market gain or loss."""
+
+    symbol: str
+    name: str
+    gain_loss: float
+    return_pct: float
+
+
+class PerformanceAnalytics(BaseModel):
+    """Extended performance metrics for the advanced breakdown view."""
+
+    annualized_return: float | None = None
+    volatility_pct: float | None = None
+    max_drawdown_pct: float | None = None
+    max_drawdown_peak_date: dt.date | None = None
+    max_drawdown_trough_date: dt.date | None = None
+    period_high: float | None = None
+    period_high_date: dt.date | None = None
+    period_low: float | None = None
+    period_low_date: dt.date | None = None
+    best_day: PerformanceDayStat | None = None
+    worst_day: PerformanceDayStat | None = None
+    positive_days: int = 0
+    negative_days: int = 0
+    flat_days: int = 0
+    real_points_count: int = 0
+    top_gainers: list[PerformanceContributor] = Field(default_factory=list)
+    top_losers: list[PerformanceContributor] = Field(default_factory=list)
+
+
 class PortfolioPerformance(BaseModel):
     """Value series and time-weighted, contribution-neutral return for a period."""
 
@@ -156,6 +195,7 @@ class PortfolioPerformance(BaseModel):
     money_weighted_return: float
     # Active holdings omitted from estimated points (no price history, e.g. crypto/CETES).
     estimated_excluded_holdings: int = 0
+    analytics: PerformanceAnalytics | None = None
     data_points: list[PerformanceDataPoint]
 
 
