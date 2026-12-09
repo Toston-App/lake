@@ -6,10 +6,14 @@ from typing import Any
 
 from dateutil.relativedelta import relativedelta
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
+from sqlalchemy import asc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import crud, models, schemas
+from app.models.account import Account
+from app.models.expense import Expense
+from app.models.income import Income
+from app.models.transfer import Transfer
 from app.api import deps
 from app.process_data.process import (
     account_charts,
@@ -54,33 +58,59 @@ async def read_all_expenses(
     return expenses
 
 
+def _account_row_to_dict(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    if hasattr(d.get("type"), "value"):
+        d["type"] = d["type"].value
+    for key in ("total_investments_usd", "total_investments_mxn"):
+        val = d.get(key)
+        d[key] = float(val) if val is not None else 0.0
+    return d
+
+
 async def all_querys(
-    db, start_date, end_date, type="days", time_difference=0, owner_id=None
+    db: AsyncSession, start_date: Date, end_date: Date, owner_id: int
 ):
-    incomes_actual_task = crud.income.get_multi_by_date(
-        db=db, owner_id=owner_id, start_date=start_date, end_date=end_date
+    """Fetch dashboard period rows via SQLAlchemy Core mappings (skips ORM hydration)."""
+    incomes_res = await db.execute(
+        select(*Income.__table__.columns)
+        .where(
+            Income.owner_id == owner_id,
+            Income.date >= start_date,
+            Income.date <= end_date,
+        )
+        .order_by(asc(Income.date))
     )
-    expenses_actual_task = crud.expense.get_multi_by_date(
-        db=db, owner_id=owner_id, start_date=start_date, end_date=end_date
+    expenses_res = await db.execute(
+        select(*Expense.__table__.columns)
+        .where(
+            Expense.owner_id == owner_id,
+            Expense.date >= start_date,
+            Expense.date <= end_date,
+        )
+        .order_by(asc(Expense.date))
     )
-    transfers_task = crud.transfer.get_multi_by_date(db=db, owner_id=owner_id, start_date=start_date, end_date=end_date)
-
-    accounts_task = crud.account.get_multi_by_owner(db=db, owner_id=owner_id)
-    places_task = crud.place.get_multi_by_owner(db=db, owner_id=owner_id)
-    categories_task = crud.category.get_multi_by_owner(db=db, owner_id=owner_id)
-    # subcategories_task = crud.subcategory.get_multi_by_owner(db=db, owner_id=owner_id)
-
-    results = await asyncio.gather(
-        incomes_actual_task,
-        expenses_actual_task,
-        transfers_task,
-        accounts_task,
-        places_task,
-        categories_task,
-        # subcategories_task
+    transfers_res = await db.execute(
+        select(*Transfer.__table__.columns)
+        .where(
+            Transfer.owner_id == owner_id,
+            Transfer.date >= start_date,
+            Transfer.date <= end_date,
+        )
+        .order_by(asc(Transfer.date))
     )
-
-    return results
+    accounts_res = await db.execute(
+        select(*Account.__table__.columns)
+        .where(Account.owner_id == owner_id)
+        .order_by(Account.name, Account.id)
+        .limit(100)
+    )
+    return (
+        [dict(r) for r in incomes_res.mappings().all()],
+        [dict(r) for r in expenses_res.mappings().all()],
+        [dict(r) for r in transfers_res.mappings().all()],
+        [_account_row_to_dict(r) for r in accounts_res.mappings().all()],
+    )
 
 
 @router.get("/{date_filter_type}/{date}", response_model=Any)
@@ -132,7 +162,7 @@ async def get_all_data(
             end_date = start_date + timedelta(days=6)
 
             with timed() as t:
-                results = await all_querys(db, start_date, end_date, "days", 6, owner_id=current_user.id)
+                results = await all_querys(db, start_date, end_date, owner_id=current_user.id)
             enrich_event(request, database={"query_duration_ms": t.ms, "query_type": "week"})
         except ValueError:
             raise HTTPException(
@@ -146,7 +176,7 @@ async def get_all_data(
             end_date = start_date + timedelta(days=num_days - 1)
 
             with timed() as t:
-                results = await all_querys(db, start_date, end_date, "months", 1, owner_id=current_user.id)
+                results = await all_querys(db, start_date, end_date, owner_id=current_user.id)
             enrich_event(request, database={"query_duration_ms": t.ms, "query_type": "month"})
         except ValueError:
             raise HTTPException(
@@ -169,7 +199,7 @@ async def get_all_data(
             end_date = Date(year, end_month, end_day)
 
             with timed() as t:
-                results = await all_querys(db, start_date, end_date, "months", 3, owner_id=current_user.id)
+                results = await all_querys(db, start_date, end_date, owner_id=current_user.id)
             enrich_event(request, database={"query_duration_ms": t.ms, "query_type": "quarter", "quarter": quarterNum})
 
         except (ValueError, IndexError):
@@ -184,7 +214,7 @@ async def get_all_data(
             end_date = Date(year, 12, 31)
 
             with timed() as t:
-                results = await all_querys(db, start_date, end_date, "days", 365, owner_id=current_user.id)
+                results = await all_querys(db, start_date, end_date, owner_id=current_user.id)
             enrich_event(request, database={"query_duration_ms": t.ms, "query_type": "year", "year": year})
         except (ValueError, IndexError):
             raise HTTPException(
@@ -199,8 +229,7 @@ async def get_all_data(
 
             with timed() as t:
                 results = await all_querys(
-                    db, start_date, end_date, "days",
-                    (end_date - start_date).days, owner_id=current_user.id,
+                    db, start_date, end_date, owner_id=current_user.id
                 )
             enrich_event(request, database={"query_duration_ms": t.ms, "query_type": "custom_range", "range_days": (end_date - start_date).days})
         except ValueError:
@@ -222,8 +251,6 @@ async def get_all_data(
         expenses_actual,
         transfers,
         accounts,
-        places,
-        categories,
     ) = results
 
     if incomes_actual == [] and expenses_actual == []:
@@ -238,7 +265,7 @@ async def get_all_data(
 
         return {
             "country": current_user.country,
-            "accounts": jsonable_encoder(accounts),
+            "accounts": accounts,
             "balance": {
                 "total": round(current_user.balance_total, 2),
                 "income": round(current_user.balance_income, 2),
@@ -246,7 +273,7 @@ async def get_all_data(
             },
             "incomes": [],
             "expenses": [],
-            "transfers": jsonable_encoder(transfers),
+            "transfers": transfers,
             "charts": {
                 "transactions": [],
                 "categories": [],
@@ -255,8 +282,8 @@ async def get_all_data(
             },
         }
 
-    total_income = sum(float(i.get("amount", 0)) for i in jsonable_encoder(incomes_actual))
-    total_expenses = sum(float(e.get("amount", 0)) for e in jsonable_encoder(expenses_actual))
+    total_income = sum(float(i["amount"] or 0) for i in incomes_actual)
+    total_expenses = sum(float(e["amount"] or 0) for e in expenses_actual)
 
     enrich_event(
         request,
@@ -266,8 +293,6 @@ async def get_all_data(
             "expenses_count": len(expenses_actual),
             "transfers_count": len(transfers),
             "accounts_count": len(accounts),
-            "places_count": len(places),
-            "categories_count": len(categories),
             "total_income": round(total_income, 2),
             "total_expenses": round(total_expenses, 2),
             "net": round(total_income - total_expenses, 2),
@@ -281,15 +306,15 @@ async def get_all_data(
 
     return {
         "country": current_user.country,
-        "accounts": jsonable_encoder(accounts),
+        "accounts": accounts,
         "balance": {
             "total": round(current_user.balance_total, 2),
             "income": round(current_user.balance_income, 2),
             "outcome": round(current_user.balance_outcome, 2),
         },
-        "incomes": jsonable_encoder(incomes_actual),
-        "expenses": jsonable_encoder(expenses_actual),
-        "transfers": jsonable_encoder(transfers)
+        "incomes": incomes_actual,
+        "expenses": expenses_actual,
+        "transfers": transfers,
     }
 
 

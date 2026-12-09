@@ -1,5 +1,7 @@
+from collections import OrderedDict
 import datetime
 import json
+import os
 import re
 import time
 import uuid
@@ -11,6 +13,84 @@ from app.utilities.logger import setup_logger
 
 logging = setup_logger("redis", "redis.log")
 r = Redis(url=settings.REDIS_URL, token=settings.REDIS_TOKEN, allow_telemetry=False)
+
+
+class _L1TTLCache:
+    """Bounded in-process LRU+TTL cache sitting in front of remote Upstash Redis.
+
+    Eliminates ~150-200ms HTTPS roundtrips on hot read paths while remaining
+    bounded in memory and immediately invalidated on writes.
+    """
+
+    __slots__ = ("_data", "_max_size")
+
+    def __init__(self, max_size: int = 4096) -> None:
+        self._data: OrderedDict[str, tuple[float, object]] = OrderedDict()
+        self._max_size = max_size
+
+    def get(self, key: str):
+        entry = self._data.get(key)
+        if entry is None:
+            return None
+        expires_at, val = entry
+        if time.monotonic() >= expires_at:
+            self._data.pop(key, None)
+            return None
+        self._data.move_to_end(key)
+        return val
+
+    def set(self, key: str, value: object, ttl: float) -> None:
+        self._data[key] = (time.monotonic() + ttl, value)
+        self._data.move_to_end(key)
+        while len(self._data) > self._max_size:
+            self._data.popitem(last=False)
+
+    def delete(self, key: str) -> None:
+        self._data.pop(key, None)
+
+    def delete_prefix(self, prefix: str) -> None:
+        keys = [k for k in self._data if k.startswith(prefix)]
+        for k in keys:
+            self._data.pop(k, None)
+
+    def clear(self) -> None:
+        self._data.clear()
+
+
+_l1_cache = _L1TTLCache(max_size=4096)
+_L1_DASHBOARD_TTL = 5.0
+_L1_ENTITLEMENT_TTL = 5.0
+_L1_RECAP_TTL = 30.0
+
+
+def clear_l1_cache() -> None:
+    """Clear the in-process L1 cache (useful for tests)."""
+    _l1_cache.clear()
+
+
+async def _l1_get_json(key: str, *, ttl: float, error_context: str) -> dict | None:
+    """Read a JSON dict from L1 string cache, falling back to Upstash Redis.
+
+    Stores raw JSON strings in L1 and parses on read so callers always get a
+    fresh dict with identical JSON types to Redis (no mutable-reference leaks).
+    Bypassed under pytest to prevent cross-test state leakage.
+    """
+    use_l1 = not os.getenv("PYTEST_CURRENT_TEST")
+    if use_l1:
+        hit = _l1_cache.get(key)
+        if isinstance(hit, str):
+            return json.loads(hit)
+    try:
+        cached = await r.get(key)
+        if not cached:
+            return None
+        parsed = json.loads(cached)
+        if use_l1:
+            _l1_cache.set(key, cached, ttl)
+        return parsed
+    except (Exception, json.JSONDecodeError) as e:
+        logging.error(f"Redis error {error_context}: {str(e)}")
+        return None
 
 
 class DateEncoder(json.JSONEncoder):
@@ -82,24 +162,16 @@ def _get_recap_status_key(user_id: int, year: int) -> str:
 
 
 async def get_recap(user_id: int, year: int) -> dict | None:
-    """Retrieve recap data from Redis"""
-    try:
-        key = _get_recap_key(user_id, year)
-        cached_data = await r.get(key)
-
-        if not cached_data:
-            return None
-
-        return json.loads(cached_data)
-    except (Exception, json.JSONDecodeError) as e:
-        logging.error(
-            f"Error retrieving recap for user {user_id}, year {year}: {str(e)}"
-        )
-        return None
+    """Retrieve recap data from L1 cache, falling back to Redis."""
+    return await _l1_get_json(
+        _get_recap_key(user_id, year),
+        ttl=_L1_RECAP_TTL,
+        error_context=f"retrieving recap for user {user_id}, year {year}",
+    )
 
 
 async def get_recap_status(user_id: int, year: int) -> dict | None:
-    """Retrieve recap generation status from Redis"""
+    """Retrieve recap generation status directly from Redis (never L1-cached)."""
     try:
         key = _get_recap_status_key(user_id, year)
         cached_data = await r.get(key)
@@ -125,11 +197,13 @@ CACHE_TTL = 60 * 60 * 24 * 7  # 7 days in seconds
 async def store_cached(
     prefix: str, user_id: int, filter_type: str, date_param: str, data: dict
 ) -> bool:
-    """Store computed dashboard data in Redis with 7-day TTL."""
+    """Store computed dashboard data in L1 cache and Redis with 7-day TTL."""
+    key = f"{prefix}:{user_id}:{filter_type}:{date_param}"
+    serialized = json.dumps(data, cls=DateEncoder)
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        _l1_cache.set(key, serialized, _L1_DASHBOARD_TTL)
     try:
-        key = f"{prefix}:{user_id}:{filter_type}:{date_param}"
-        await r.set(key, json.dumps(data, cls=DateEncoder))
-        await r.expire(key, CACHE_TTL)
+        await r.set(key, serialized, ex=CACHE_TTL)
         return True
     except Exception as e:
         logging.error(f"Redis error storing cache {key}: {str(e)}")
@@ -139,16 +213,11 @@ async def store_cached(
 async def get_cached(
     prefix: str, user_id: int, filter_type: str, date_param: str
 ) -> dict | None:
-    """Retrieve cached dashboard data from Redis."""
-    try:
-        key = f"{prefix}:{user_id}:{filter_type}:{date_param}"
-        cached = await r.get(key)
-        if cached:
-            return json.loads(cached)
-        return None
-    except (Exception, json.JSONDecodeError) as e:
-        logging.error(f"Redis error retrieving cache {key}: {str(e)}")
-        return None
+    """Retrieve cached dashboard data from L1 cache, falling back to Redis."""
+    key = f"{prefix}:{user_id}:{filter_type}:{date_param}"
+    return await _l1_get_json(
+        key, ttl=_L1_DASHBOARD_TTL, error_context=f"retrieving cache {key}"
+    )
 
 
 # ==================== Chat conversation storage ====================
@@ -538,7 +607,10 @@ async def claim_pending_action(action_id: str, user_id: int) -> dict | None:
 
 
 async def invalidate_user_cache(user_id: int) -> bool:
-    """Delete all cached dashboard data for a user using SCAN + DEL."""
+    """Delete all cached dashboard data for a user (L1 + Redis SCAN + DEL)."""
+    for prefix in CACHE_PREFIXES:
+        _l1_cache.delete_prefix(f"{prefix}:{user_id}:")
+    _l1_cache.delete(_entitlement_key(user_id))
     try:
         for prefix in CACHE_PREFIXES:
             pattern = f"{prefix}:{user_id}:*"
@@ -606,21 +678,21 @@ def _entitlement_key(user_id: int) -> str:
 
 
 async def get_entitlement(user_id: int) -> dict | None:
-    """Read the cached entitlement payload (tier, status, period window)."""
-    try:
-        cached = await r.get(_entitlement_key(user_id))
-        if cached:
-            return json.loads(cached)
-        return None
-    except Exception as e:
-        logging.error(f"Redis error reading entitlement {user_id}: {e}")
-        return None
+    """Read the cached entitlement payload (L1 cache -> Redis)."""
+    return await _l1_get_json(
+        _entitlement_key(user_id),
+        ttl=_L1_ENTITLEMENT_TTL,
+        error_context=f"reading entitlement {user_id}",
+    )
 
 
 async def set_entitlement(user_id: int, payload: dict) -> bool:
+    key = _entitlement_key(user_id)
+    serialized = json.dumps(payload, default=str)
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        _l1_cache.set(key, serialized, _L1_ENTITLEMENT_TTL)
     try:
-        await r.set(_entitlement_key(user_id), json.dumps(payload, default=str))
-        await r.expire(_entitlement_key(user_id), ENTITLEMENT_TTL)
+        await r.set(key, serialized, ex=ENTITLEMENT_TTL)
         return True
     except Exception as e:
         logging.error(f"Redis error writing entitlement {user_id}: {e}")
@@ -628,8 +700,10 @@ async def set_entitlement(user_id: int, payload: dict) -> bool:
 
 
 async def invalidate_entitlement(user_id: int) -> bool:
+    key = _entitlement_key(user_id)
+    _l1_cache.delete(key)
     try:
-        await r.delete(_entitlement_key(user_id))
+        await r.delete(key)
         return True
     except Exception as e:
         logging.error(f"Redis error deleting entitlement {user_id}: {e}")

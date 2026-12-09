@@ -81,10 +81,32 @@ class FakeAxiomClient:
         self.events.append(event)
 
 
-def make_middleware(sample_rate=0.0):
-    return WideEventsMiddleware(
-        AsyncMock(), service_name="test", service_version="1", sample_rate=sample_rate
+async def run_middleware(request: Request, call_next, sample_rate: float = 0.0) -> Response:
+    async def inner_app(scope, receive, send):
+        resp = await call_next(Request(scope, receive))
+        await resp(scope, receive, send)
+
+    mw = WideEventsMiddleware(
+        inner_app, service_name="test", service_version="1", sample_rate=sample_rate
     )
+    status_code = 500
+    headers = {}
+    body_chunks = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            for k, v in message.get("headers", ()):
+                headers[k.decode("latin-1")] = v.decode("latin-1")
+        elif message["type"] == "http.response.body":
+            body_chunks.append(message.get("body", b""))
+
+    await mw(request.scope, receive, send)
+    return Response(content=b"".join(body_chunks), status_code=status_code, headers=headers)
 
 
 def test_operation_inventory_covers_all_routes():
@@ -156,7 +178,7 @@ def test_http_context_redacts_search_and_referer_query():
 async def test_failures_are_always_emitted(monkeypatch):
     fake = FakeAxiomClient()
     monkeypatch.setattr(wide_events, "get_axiom_client", lambda: fake)
-    response = await make_middleware().dispatch(
+    response = await run_middleware(
         make_request(endpoint_name="get_asset"),
         AsyncMock(return_value=Response(status_code=404)),
     )
@@ -170,7 +192,7 @@ async def test_failures_are_always_emitted(monkeypatch):
 async def test_successes_remain_sampled(monkeypatch):
     fake = FakeAxiomClient()
     monkeypatch.setattr(wide_events, "get_axiom_client", lambda: fake)
-    await make_middleware().dispatch(
+    await run_middleware(
         make_request(), AsyncMock(return_value=Response(status_code=200))
     )
     assert fake.events == []
@@ -182,13 +204,13 @@ async def test_partial_success_bypasses_sampling(monkeypatch):
     monkeypatch.setattr(wide_events, "get_axiom_client", lambda: fake)
     request = make_request(endpoint_name="refresh_all_prices")
 
-    async def call_next(_):
+    async def call_next(req):
         partial_investment_failure(
-            request, reason="prices_unavailable", failed_count=1, updated_count=2
+            req, reason="prices_unavailable", failed_count=1, updated_count=2
         )
         return Response(status_code=200)
 
-    await make_middleware().dispatch(request, call_next)
+    await run_middleware(request, call_next)
     assert len(fake.events) == 1
     assert fake.events[0]["investment"]["outcome"] == "partial_failure"
 
@@ -203,7 +225,7 @@ async def test_unexpected_error_omits_sensitive_message(monkeypatch):
         raise RuntimeError(secret)
 
     with pytest.raises(RuntimeError):
-        await make_middleware().dispatch(make_request(), call_next)
+        await run_middleware(make_request(), call_next)
     assert fake.events[0]["error"]["type"] == "RuntimeError"
     assert "message" not in fake.events[0]["error"]
     assert secret not in str(fake.events[0])
@@ -211,11 +233,13 @@ async def test_unexpected_error_omits_sensitive_message(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_axiom_failure_does_not_break_request(monkeypatch):
-    failing = AsyncMock()
-    failing.log.side_effect = RuntimeError("telemetry unavailable")
+    class FailingAxiom:
+        log = AsyncMock(side_effect=RuntimeError("telemetry unavailable"))
+
+    failing = FailingAxiom()
     monkeypatch.setattr(wide_events, "get_axiom_client", lambda: failing)
-    response = await make_middleware(1.0).dispatch(
-        make_request(), AsyncMock(return_value=Response(status_code=200))
+    response = await run_middleware(
+        make_request(), AsyncMock(return_value=Response(status_code=200)), sample_rate=1.0
     )
     assert response.status_code == 200
     failing.log.assert_awaited_once()

@@ -7,11 +7,21 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 
-engine = create_engine(str(settings.SQLALCHEMY_DATABASE_URI), pool_pre_ping=True)
+engine = create_engine(
+    str(settings.SQLALCHEMY_DATABASE_URI),
+    pool_size=2,
+    max_overflow=3,
+    pool_recycle=300,
+    pool_pre_ping=True,
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 engine_async = create_async_engine(
-    settings.SQLALCHEMY_DATABASE_URI_ASYNC.unicode_string(), pool_pre_ping=True
+    settings.SQLALCHEMY_DATABASE_URI_ASYNC.unicode_string(),
+    pool_size=12,
+    max_overflow=8,
+    pool_recycle=300,
+    pool_pre_ping=True,
 )
 async_session = sessionmaker(
     bind=engine_async,

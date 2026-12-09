@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi_pagination import add_pagination as PaginationProvider
 from starlette.middleware.cors import CORSMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.api_v1.api import api_router
 from app.api.api_v2.api import api_router as api_router_v2
@@ -157,31 +158,58 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def add_csp_header(request: Request, call_next):
-    response = await call_next(request)
+_BASE_CSP_DIRECTIVES = (
+    "default-src 'self'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "script-src-elem 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js https://cdn.jsdelivr.net/npm/redoc@next/bundles/redoc.standalone.js",
+    "style-src-elem 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css",
+    "base-uri 'self'",
+    "font-src 'self' https: data:",
+    "frame-ancestors 'self'",
+    "object-src 'none'",
+    "script-src-attr 'none'",
+)
+_CSP_HEADER_DOCS = (
+    b"content-security-policy",
+    "; ".join(_BASE_CSP_DIRECTIVES).encode("ascii"),
+)
+_CSP_HEADER_DEFAULT = (
+    b"content-security-policy",
+    "; ".join((*_BASE_CSP_DIRECTIVES, TRUSTED_TYPES_DIRECTIVE)).encode("ascii"),
+)
 
-    csp_directives = [
-        "default-src 'self'",
-        "img-src 'self' data:",
-        "connect-src 'self'",
-        "script-src 'self'",
-        "style-src 'self' 'unsafe-inline'",
-        "script-src-elem 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js https://cdn.jsdelivr.net/npm/redoc@next/bundles/redoc.standalone.js",
-        "style-src-elem 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css",
-        "base-uri 'self'",
-        "font-src 'self' https: data:",
-        "frame-ancestors 'self'",
-        "object-src 'none'",
-        "script-src-attr 'none'",
-    ]
-    if request.url.path not in DOCS_PATHS:
-        csp_directives.append(TRUSTED_TYPES_DIRECTIVE)
 
-    csp_policy = "; ".join(csp_directives)
-    response.headers["Content-Security-Policy"] = csp_policy
+class CSPHeaderMiddleware:
+    """Pure ASGI middleware that appends a precomputed CSP header with zero per-request string work."""
 
-    return response
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        header = (
+            _CSP_HEADER_DOCS
+            if scope.get("path") in DOCS_PATHS
+            else _CSP_HEADER_DEFAULT
+        )
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", ()))
+                headers.append(header)
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+app.add_middleware(CSPHeaderMiddleware)
 
 
 security = HTTPBasic()
@@ -263,5 +291,5 @@ app.router.add_route(
 
 
 @app.get("/api/v1/utils/health-check/")
-def health_check():
+async def health_check():
     return {"status": "ok", "random_number": random.randint(1, 100)}

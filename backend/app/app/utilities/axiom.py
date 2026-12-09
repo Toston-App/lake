@@ -37,8 +37,9 @@ class AxiomClient:
         self.ingest_url = f"{self.base_url}/datasets/{dataset}/ingest"
 
         self._buffer: List[Dict[str, Any]] = []
-        self._lock = asyncio.Lock()
         self._flush_task: Optional[asyncio.Task] = None
+        self._pending_tasks: set[asyncio.Task] = set()
+        self._max_pending_flushes = 8
         self._client: Optional[httpx.AsyncClient] = None
 
         if not enabled:
@@ -73,53 +74,63 @@ class AxiomClient:
             except asyncio.CancelledError:
                 pass
 
-        # Flush any remaining events
+        # Flush any remaining events and wait for in-flight batches
         await self.flush()
+        if self._pending_tasks:
+            await asyncio.gather(*list(self._pending_tasks), return_exceptions=True)
 
         # Close the HTTP client
         if self._client:
             await self._client.aclose()
 
-    async def log(self, event: Dict[str, Any]) -> None:
-        """
-        Add an event to the buffer.
+    def enqueue(self, event: Dict[str, Any]) -> None:
+        """Non-blocking O(1) enqueue of an event onto the buffer.
 
-        Events are automatically flushed when:
-        - Buffer reaches batch_size
-        - flush_interval seconds have passed (background task)
-        - Manually calling flush()
+        Never blocks the HTTP request path on network I/O or lock contention.
+        When the buffer reaches `batch_size`, the batch is swapped out and
+        flushed in a background asyncio task.
         """
         if not self.enabled:
-            # Still log to stdout for development
             print(json.dumps(event, default=str))
             return
 
-        # Ensure timestamp is present
         if "_time" not in event:
             event["_time"] = datetime.utcnow().isoformat() + "Z"
 
-        async with self._lock:
-            self._buffer.append(event)
+        self._buffer.append(event)
 
-            # Auto-flush if buffer is full
-            if len(self._buffer) >= self.batch_size:
-                await self._flush_buffer()
+        if len(self._buffer) >= self.batch_size:
+            events = self._buffer
+            self._buffer = []
+            if len(self._pending_tasks) >= self._max_pending_flushes:
+                # Shed telemetry load rather than accumulating unbounded tasks during Axiom outages.
+                return
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(self._send_batch(events))
+                self._pending_tasks.add(task)
+                task.add_done_callback(self._pending_tasks.discard)
+            except RuntimeError:
+                # No running event loop; drop gracefully
+                pass
+
+    async def log(self, event: Dict[str, Any]) -> None:
+        """Add an event to the buffer without blocking on network I/O."""
+        self.enqueue(event)
 
     async def flush(self) -> None:
         """Manually flush all buffered events"""
-        if not self.enabled:
+        if not self.enabled or not self._buffer:
             return
 
-        async with self._lock:
-            await self._flush_buffer()
+        events = self._buffer
+        self._buffer = []
+        await self._send_batch(events)
 
-    async def _flush_buffer(self) -> None:
-        """Internal method to flush buffer (must be called with lock held)"""
-        if not self._buffer or not self._client:
+    async def _send_batch(self, events: List[Dict[str, Any]]) -> None:
+        """Send a batch of events to Axiom without holding any lock."""
+        if not events or not self._client:
             return
-
-        events = self._buffer.copy()
-        self._buffer.clear()
 
         try:
             # default=str so one non-JSON value (date, Decimal, enum) can't
@@ -138,11 +149,9 @@ class AxiomClient:
                     print(f"⚠️  Axiom: {ingested} events ingested, {failed} failed")
             else:
                 print(f"❌ Failed to send events to Axiom: {response.status_code} - {response.text}")
-                # Could implement retry logic here
 
         except Exception as e:
             print(f"❌ Error sending events to Axiom: {str(e)}")
-            # Could implement retry logic here
 
     async def _periodic_flush(self) -> None:
         """Background task that flushes buffer periodically"""

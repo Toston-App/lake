@@ -26,51 +26,6 @@ def get_percentage(past, actual):
 
 
 def get_df(expenses, incomes, transfers, accounts, places, categories):
-    def get_account_id(row):
-        return row["account_id"]
-
-    def get_category_name(row):
-        category_id = row["category_id"]
-        if pd.notna(category_id) and category_id in categories_df.index:
-            return categories_df.loc[category_id, "name"]
-
-        return None
-
-    def get_subcategory_name(row):
-        subcategory_id = row["subcategory_id"]
-        if pd.notna(subcategory_id) and subcategory_id in subcategories_df.index:
-            return subcategories_df.loc[subcategory_id, "name"]
-
-        return "Sin Subcategoría"
-
-    def get_income_category_id(row):
-        subcategory_id = row["subcategory_id"]
-        if pd.notna(subcategory_id) and subcategory_id in subcategories_df.index:
-            return subcategories_df.loc[subcategory_id, "category_id"]
-
-        return None
-
-    def get_place_name(row):
-        place_id = row["place_id"]
-        if pd.notna(place_id) and place_id in places_df.index:
-            return places_df.loc[place_id, "name"]
-
-        return None
-
-    def get_category_color(row):
-        category_id = row["category_id"]
-        if pd.notna(category_id) and category_id in categories_df.index:
-            return categories_df.loc[category_id, "color"]
-        return None
-
-    def get_income_category_color(row):
-        subcategory_id = row["subcategory_id"]
-        if pd.notna(subcategory_id) and subcategory_id in subcategories_df.index:
-            category_id = subcategories_df.loc[subcategory_id, "category_id"]
-            if category_id in categories_df.index:
-                return categories_df.loc[category_id, "color"]
-        return None
-
     incomes_df = pd.DataFrame(incomes)
     expenses_df = pd.DataFrame(expenses)
     transfers_df = pd.DataFrame(transfers)
@@ -94,16 +49,33 @@ def get_df(expenses, incomes, transfers, accounts, places, categories):
     if not accounts_df.empty:
         accounts_df.set_index("id", inplace=True)
 
+    # Precompute O(1) lookup dicts for vectorized Series.map() (replaces slow axis=1 apply)
+    cat_name_map = categories_df["name"].to_dict() if not categories_df.empty else {}
+    cat_color_map = categories_df["color"].to_dict() if not categories_df.empty else {}
+    sub_name_map = subcategories_df["name"].to_dict() if not subcategories_df.empty else {}
+    sub_cat_id_map = (
+        subcategories_df["category_id"].to_dict() if not subcategories_df.empty else {}
+    )
+    place_name_map = places_df["name"].to_dict() if not places_df.empty else {}
+
+    def _map_or_none(series: pd.Series, mapping: dict) -> pd.Series:
+        mapped = series.map(mapping)
+        return mapped.astype(object).where(pd.notna(mapped), None)
+
     if not expenses_df.empty:
         expenses_df["type"] = "expense"
         expenses_df["amount"] = -expenses_df["amount"]
         expenses_df.set_index("id", inplace=True)
 
-        expenses_df["place"] = expenses_df.apply(get_place_name, axis=1)
-        expenses_df["account"] = expenses_df.apply(get_account_id, axis=1)
-        expenses_df["category"] = expenses_df.apply(get_category_name, axis=1)
-        expenses_df["subcategory"] = expenses_df.apply(get_subcategory_name, axis=1)
-        expenses_df["category_color"] = expenses_df.apply(get_category_color, axis=1)
+        expenses_df["place"] = _map_or_none(expenses_df["place_id"], place_name_map)
+        expenses_df["account"] = expenses_df["account_id"]
+        expenses_df["category"] = _map_or_none(expenses_df["category_id"], cat_name_map)
+        expenses_df["subcategory"] = (
+            expenses_df["subcategory_id"].map(sub_name_map).fillna("Sin Subcategoría")
+        )
+        expenses_df["category_color"] = _map_or_none(
+            expenses_df["category_id"], cat_color_map
+        )
 
         expenses_df.drop(
             columns=[
@@ -118,26 +90,30 @@ def get_df(expenses, incomes, transfers, accounts, places, categories):
         incomes_df["type"] = "income"
         incomes_df.set_index("id", inplace=True)
 
-        incomes_df["account"] = incomes_df.apply(get_account_id, axis=1)
-        incomes_df["place"] = incomes_df.apply(get_place_name, axis=1)
-        incomes_df["subcategory"] = incomes_df.apply(get_subcategory_name, axis=1)
-        incomes_df["category_id"] = incomes_df.apply(get_income_category_id, axis=1)
-        incomes_df["category"] = incomes_df.apply(get_category_name, axis=1)
-        incomes_df["category_color"] = incomes_df.apply(get_income_category_color, axis=1)
+        incomes_df["account"] = incomes_df["account_id"]
+        incomes_df["place"] = _map_or_none(incomes_df["place_id"], place_name_map)
+        incomes_df["subcategory"] = (
+            incomes_df["subcategory_id"].map(sub_name_map).fillna("Sin Subcategoría")
+        )
+        incomes_df["category_id"] = incomes_df["subcategory_id"].map(sub_cat_id_map)
+        incomes_df["category"] = _map_or_none(incomes_df["category_id"], cat_name_map)
+        incomes_df["category_color"] = _map_or_none(
+            incomes_df["category_id"], cat_color_map
+        )
 
         # If any category fields are None, try to get values from other incomes
-        if not incomes_df.empty:
-            non_null_categories = incomes_df["category_id"].dropna()
-            if not non_null_categories.empty:
-                fallback_category_id = non_null_categories.iloc[0]
-                incomes_df["category_id"] = incomes_df["category_id"].fillna(fallback_category_id)
+        non_null_categories = incomes_df["category_id"].dropna()
+        if not non_null_categories.empty:
+            fallback_category_id = non_null_categories.iloc[0]
+            incomes_df["category_id"] = incomes_df["category_id"].fillna(fallback_category_id)
 
-                # Get the corresponding category name and color from the fallback category_id
-                if fallback_category_id in categories_df.index:
-                    fallback_category = categories_df.loc[fallback_category_id, "name"]
-                    fallback_color = categories_df.loc[fallback_category_id, "color"]
-                    incomes_df["category"] = incomes_df["category"].fillna(fallback_category)
-                    incomes_df["category_color"] = incomes_df["category_color"].fillna(fallback_color)
+            if fallback_category_id in cat_name_map:
+                incomes_df["category"] = incomes_df["category"].fillna(
+                    cat_name_map[fallback_category_id]
+                )
+                incomes_df["category_color"] = incomes_df["category_color"].fillna(
+                    cat_color_map.get(fallback_category_id)
+                )
 
         incomes_df.drop(
             columns=["account_id", "place_id", "owner_id"],
