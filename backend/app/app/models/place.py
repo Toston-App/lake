@@ -16,6 +16,8 @@ class Place(Base):
     id: int = Column(Integer, primary_key=True, index=True, nullable=False, unique=True)
     name: str = Column(String, index=True)
     is_online: bool = Column(Boolean, index=True, default=True)
+    domain: str | None = Column(String(255), nullable=True)
+    logo_url: str | None = Column(String(512), nullable=True)
     owner_id: int = Column(Integer, ForeignKey("user.id"))
     owner: "User" = relationship("User", back_populates="places")
     expenses: list["Expense"] = relationship("Expense", back_populates="place")

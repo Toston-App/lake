@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app import crud, models, schemas
+from app.services import place_classifier as place_classifier_service
 from app.services import recurring as recurring_service
 from app.services.errors import DomainError, NotFoundError, PermissionDeniedError
 
@@ -118,9 +119,7 @@ async def update_subcategory(
     )
 
 
-async def delete_subcategory(
-    db: AsyncSession, user: models.User, subcategory_id: int
-):
+async def delete_subcategory(db: AsyncSession, user: models.User, subcategory_id: int):
     await get_subcategory(db, user, subcategory_id)
     await recurring_service.pause_for_deleted(db, "subcategory", [subcategory_id])
     await crud.subcategory.remove(db=db, id=subcategory_id)
@@ -148,7 +147,39 @@ async def get_place(db: AsyncSession, user: models.User, place_id: int):
 async def create_place(
     db: AsyncSession, user: models.User, place_in: schemas.PlaceCreate
 ):
-    return await crud.place.create_with_owner(db=db, obj_in=place_in, owner_id=user.id)
+    payload = place_in.model_copy()
+
+    if payload.domain is not None:
+        payload.domain = place_classifier_service.normalize_domain(payload.domain)
+
+    if payload.is_online is None:
+        classification = await place_classifier_service.classify_place_name(
+            payload.name, use_ai=True
+        )
+        payload.is_online = (
+            classification.is_online
+            if classification.status == "detected"
+            and classification.is_online is not None
+            else False
+        )
+        if not payload.domain and classification.domain:
+            payload.domain = classification.domain
+        if not payload.logo_url and classification.logo_url:
+            payload.logo_url = classification.logo_url
+    elif not payload.domain and not payload.logo_url:
+        # User explicitly chose online/physical; still enrich brand domain/logo cheaply
+        classification = await place_classifier_service.classify_place_name(
+            payload.name, use_ai=False
+        )
+        if classification.domain:
+            payload.domain = classification.domain
+        if classification.logo_url:
+            payload.logo_url = classification.logo_url
+
+    if payload.domain and not payload.logo_url:
+        payload.logo_url = place_classifier_service.build_favicon_url(payload.domain)
+
+    return await crud.place.create_with_owner(db=db, obj_in=payload, owner_id=user.id)
 
 
 async def update_place(
@@ -158,8 +189,22 @@ async def update_place(
     place_in: schemas.PlaceUpdate,
 ):
     place = await get_place(db, user, place_id)
-    place_in.updated_at = datetime.now(timezone.utc)
-    return await crud.place.update(db=db, db_obj=place, obj_in=place_in)
+    update_data = place_in.model_dump(exclude_unset=True)
+    update_data["updated_at"] = datetime.now(timezone.utc)
+
+    if "domain" in update_data:
+        normalized_domain = place_classifier_service.normalize_domain(
+            update_data["domain"]
+        )
+        update_data["domain"] = normalized_domain
+        if "logo_url" not in update_data:
+            update_data["logo_url"] = place_classifier_service.build_favicon_url(
+                normalized_domain
+            )
+    elif "logo_url" in update_data and update_data["logo_url"] is not None:
+        update_data["logo_url"] = update_data["logo_url"].strip() or None
+
+    return await crud.place.update(db=db, db_obj=place, obj_in=update_data)
 
 
 async def delete_place(db: AsyncSession, user: models.User, place_id: int):

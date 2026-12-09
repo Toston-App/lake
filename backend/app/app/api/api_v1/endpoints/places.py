@@ -1,13 +1,16 @@
+from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import models, schemas
 from app.api import deps
 from app.services import catalog as catalog_service
+from app.services import place_analytics as place_analytics_service
+from app.services import place_classifier as place_classifier_service
 from app.services.errors import ServiceError, raise_http
-from app.utilities.wide_events import enrich_event
+from app.utilities.wide_events import enrich_event, timed
 
 router = APIRouter()
 
@@ -29,12 +32,213 @@ async def read_places(
         query={"type": "list_places", "skip": skip, "limit": limit},
     )
 
-    places = await catalog_service.list_places(
-        db, current_user, skip=skip, limit=limit
+    places = await catalog_service.list_places(db, current_user, skip=skip, limit=limit)
+
+    enrich_event(
+        request, database={"operation": "list_places", "results_count": len(places)}
+    )
+    return places
+
+
+@router.get("/analytics", response_model=schemas.PlacesAnalyticsResponse)
+async def read_places_analytics(
+    request: Request,
+    db: AsyncSession = Depends(deps.async_get_db),
+    start_date: date | None = Query(
+        None, description="Inclusive start date (YYYY-MM-DD)"
+    ),
+    end_date: date | None = Query(None, description="Inclusive end date (YYYY-MM-DD)"),
+    account_id: int | None = Query(None, description="Optional account filter"),
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    Retrieve aggregated spending, frequency, channel split, and timeline analytics across places.
+    """
+    enrich_event(
+        request,
+        user={"id": current_user.id, "email": current_user.email},
+        query={
+            "type": "places_analytics",
+            "start_date": str(start_date) if start_date else None,
+            "end_date": str(end_date) if end_date else None,
+            "account_id": account_id,
+        },
     )
 
-    enrich_event(request, database={"operation": "list_places", "results_count": len(places)})
-    return places
+    try:
+        with timed() as t:
+            result = await place_analytics_service.get_places_analytics(
+                db,
+                current_user,
+                start_date=start_date,
+                end_date=end_date,
+                account_id=account_id,
+            )
+    except ServiceError as exc:
+        raise_http(exc)
+
+    enrich_event(
+        request,
+        database={
+            "operation": "places_analytics",
+            "duration_ms": t.ms,
+            "results_count": len(result.places),
+        },
+    )
+    return result
+
+
+
+@router.get(
+    "/unassigned-analytics",
+    response_model=schemas.UnassignedExpensesAnalyticsResponse,
+)
+async def read_unassigned_expenses_analytics(
+    request: Request,
+    db: AsyncSession = Depends(deps.async_get_db),
+    start_date: date | None = Query(
+        None, description="Inclusive start date (YYYY-MM-DD)"
+    ),
+    end_date: date | None = Query(None, description="Inclusive end date (YYYY-MM-DD)"),
+    account_id: int | None = Query(None, description="Optional account filter"),
+    limit: int = Query(100, ge=1, le=500, description="Max expenses to return"),
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    Retrieve breakdown and list of expenses that have no site/place assigned.
+    """
+    enrich_event(
+        request,
+        user={"id": current_user.id, "email": current_user.email},
+        query={
+            "type": "unassigned_places_analytics",
+            "start_date": str(start_date) if start_date else None,
+            "end_date": str(end_date) if end_date else None,
+            "account_id": account_id,
+            "limit": limit,
+        },
+    )
+
+    try:
+        with timed() as t:
+            result = await place_analytics_service.get_unassigned_expenses_analytics(
+                db,
+                current_user,
+                start_date=start_date,
+                end_date=end_date,
+                account_id=account_id,
+                limit=limit,
+            )
+    except ServiceError as exc:
+        raise_http(exc)
+
+    enrich_event(
+        request,
+        database={
+            "operation": "unassigned_places_analytics",
+            "duration_ms": t.ms,
+            "results_count": len(result.transactions),
+        },
+    )
+    return result
+
+
+@router.post("/classify", response_model=schemas.PlaceClassificationResult)
+async def classify_place(
+    *,
+    request: Request,
+    payload: schemas.PlaceClassifyRequest,
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    Automatically classify a place name as online or physical and resolve its brand domain/favicon.
+    """
+    enrich_event(
+        request,
+        user={"id": current_user.id, "email": current_user.email},
+        operation={"type": "classify_place"},
+    )
+    with timed() as t:
+        result = await place_classifier_service.classify_place_name(
+            payload.name, use_ai=payload.use_ai
+        )
+    enrich_event(
+        request,
+        operation={
+            "type": "classify_place",
+            "duration_ms": t.ms,
+            "status": result.status,
+            "source": result.source,
+        },
+    )
+    return result
+
+
+@router.post("/classify-all", response_model=schemas.PlaceClassifyAllResponse)
+async def classify_all_places(
+    *,
+    request: Request,
+    db: AsyncSession = Depends(deps.async_get_db),
+    payload: schemas.PlaceClassifyAllRequest | None = Body(default=None),
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    Check all registered places for the current user to classify online vs physical and fetch logos.
+    Set `apply_confident=true` to persist confident matches immediately, or leave `false` to preview
+    changes and let the user decide on uncertain places before calling `/bulk-update`.
+    """
+    opts = payload or schemas.PlaceClassifyAllRequest()
+    enrich_event(
+        request,
+        user={"id": current_user.id, "email": current_user.email},
+        operation={
+            "type": "classify_all_places",
+            "apply_confident": opts.apply_confident,
+        },
+    )
+    with timed() as t:
+        result = await place_classifier_service.classify_all_user_places(
+            db,
+            current_user,
+            apply_confident=opts.apply_confident,
+            use_ai=opts.use_ai,
+        )
+    enrich_event(
+        request,
+        operation={
+            "type": "classify_all_places",
+            "duration_ms": t.ms,
+            "total": result.total,
+            "detected": result.detected_count,
+            "unknown": result.unknown_count,
+            "applied": result.applied_count,
+        },
+    )
+    return result
+
+
+@router.post("/bulk-update", response_model=schemas.PlaceBulkUpdateResponse)
+async def bulk_update_places(
+    *,
+    request: Request,
+    db: AsyncSession = Depends(deps.async_get_db),
+    payload: schemas.PlaceBulkUpdateRequest,
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    Apply reviewed online/physical classifications and brand domains/logos in bulk.
+    """
+    enrich_event(
+        request,
+        user={"id": current_user.id, "email": current_user.email},
+        operation={"type": "bulk_update_places", "count": len(payload.updates)},
+    )
+    try:
+        return await place_classifier_service.bulk_update_places(
+            db, current_user, payload.updates
+        )
+    except ServiceError as exc:
+        raise_http(exc)
 
 
 @router.post("", response_model=schemas.Place)
@@ -46,7 +250,8 @@ async def create_place(
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
-    Create new place.
+    Create new place. If `is_online` is omitted, automatically detects whether it is online or physical
+    and resolves a brand domain/favicon when recognized.
     """
     enrich_event(
         request,
@@ -58,6 +263,59 @@ async def create_place(
 
     enrich_event(request, database={"operation": "create_place", "id": place.id})
     return place
+
+
+@router.get("/{id}/analytics", response_model=schemas.PlaceDetailAnalyticsResponse)
+async def read_place_analytics(
+    *,
+    request: Request,
+    db: AsyncSession = Depends(deps.async_get_db),
+    id: int,
+    start_date: date | None = Query(
+        None, description="Inclusive start date (YYYY-MM-DD)"
+    ),
+    end_date: date | None = Query(None, description="Inclusive end date (YYYY-MM-DD)"),
+    account_id: int | None = Query(None, description="Optional account filter"),
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """
+    Retrieve detailed spending analytics, category/account breakdowns, day-of-week habits,
+    timeline, and recent transactions for a single place.
+    """
+    enrich_event(
+        request,
+        user={"id": current_user.id, "email": current_user.email},
+        query={
+            "type": "place_detail_analytics",
+            "place_id": id,
+            "start_date": str(start_date) if start_date else None,
+            "end_date": str(end_date) if end_date else None,
+            "account_id": account_id,
+        },
+    )
+
+    try:
+        with timed() as t:
+            result = await place_analytics_service.get_place_detail_analytics(
+                db,
+                current_user,
+                id,
+                start_date=start_date,
+                end_date=end_date,
+                account_id=account_id,
+            )
+    except ServiceError as exc:
+        raise_http(exc)
+
+    enrich_event(
+        request,
+        database={
+            "operation": "place_detail_analytics",
+            "duration_ms": t.ms,
+            "place_id": id,
+        },
+    )
+    return result
 
 
 @router.get("/{id}", response_model=schemas.Place)
@@ -93,7 +351,7 @@ async def update_place(
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
-    Update an place.
+    Update a place.
     """
     enrich_event(
         request,
@@ -116,7 +374,7 @@ async def delete_place(
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     """
-    Delete an place.
+    Delete a place.
     """
     enrich_event(
         request,
