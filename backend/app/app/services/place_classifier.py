@@ -14,39 +14,124 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Literal
+from contextlib import AbstractAsyncContextManager
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from typing import Any, Literal
 from urllib.parse import quote, urlparse
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.providers.openrouter import OpenRouterProvider
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import crud, models
 from app.core.config import settings
-from app.models.place import Place
+from app.core.tiers import FEATURE_PLACE_CLASSIFICATION, has_feature
+from app.db.session import async_session
+from app.models.place import Place, PlaceClassificationUsage
 from app.schemas.place import (
     PlaceBulkClassificationItem,
     PlaceBulkUpdateItem,
     PlaceBulkUpdateResponse,
+    PlaceClassificationAccess,
     PlaceClassificationResult,
     PlaceClassifyAllResponse,
 )
-from app.services.errors import NotFoundError, PermissionDeniedError
+from app.services.errors import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ServiceError,
+)
+from app.services.place_brands import (
+    _ALL_BRANDS,
+    _COMMON_TLDS,
+    _ONLINE_KEYWORDS,
+    _PHYSICAL_DOMAIN_MAP,
+    _PHYSICAL_KEYWORDS,
+    _BrandRule,
+)
+from app.utilities.redis import invalidate_user_cache
 
 logger = logging.getLogger(__name__)
 
 AI_CONFIDENCE_THRESHOLD = 0.70
 AI_BATCH_SIZE = 35
+AI_MAX_CONCURRENT_BATCHES = 3
+AI_MAX_BULK_BATCHES = 5
 AI_SINGLE_TIMEOUT_SECONDS = 5.0
 AI_BULK_TIMEOUT_SECONDS = 18.0
+
+# Free users get one bulk scan every 2 months (60 days); paid tiers are unlimited.
+FREE_SCAN_COOLDOWN = timedelta(days=60)
+STALE_CLAIM = timedelta(minutes=5)
+CANCEL_COOLDOWN = timedelta(seconds=30)
+RELEASE_TIMEOUT_S = 10
+
+
+class PlaceScanStatus(str, Enum):
+    """`place_classification_usage.status`; stored as these strings."""
+
+    running = "running"
+    done = "done"
+    cancelled = "cancelled"
+
+
+class PlaceScanLimitError(ServiceError):
+    """A free user has already run a bulk place scan within the cooldown window."""
+
+    status_code = 402
+    event_outcome = "free_place_scan_cooldown"
+
+    def __init__(
+        self,
+        last_scan_at: datetime | None,
+        next_available_at: datetime | None,
+    ):
+        super().__init__(
+            "Bulk place classification is limited to one scan every 2 months on the free plan"
+        )
+        self.last_scan_at = last_scan_at
+        self.next_available_at = next_available_at
+
+    def detail(self) -> dict[str, Any]:
+        return {
+            "reason": "place_classification_limit",
+            "message": self.message,
+            "tier": "free",
+            "last_scan_at": self.last_scan_at.isoformat()
+            if self.last_scan_at
+            else None,
+            "next_available_at": self.next_available_at.isoformat()
+            if self.next_available_at
+            else None,
+            "upgrade_url": "/account",
+        }
+
+
+class PlaceScanCooldownError(ServiceError):
+    """The last bulk scan was cancelled moments ago."""
+
+    status_code = 429
+    event_outcome = "cancel_cooldown"
+
+    def __init__(self, retry_after: int):
+        super().__init__("A scan was just cancelled; try again shortly")
+        self.retry_after = retry_after
+
+    def detail(self) -> dict[str, Any]:
+        return {"reason": "cancel_cooldown", "retry_after": self.retry_after}
+
+    def headers(self) -> dict[str, str]:
+        return {"Retry-After": str(self.retry_after)}
 
 _DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 _URL_TOKEN_RE = re.compile(
@@ -55,568 +140,6 @@ _URL_TOKEN_RE = re.compile(
 )
 _IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-
-# Valid common TLDs to avoid misinterpreting abbreviations like "dr.house" or "st.louis" as URLs
-_COMMON_TLDS = frozenset(
-    {
-        "com",
-        "org",
-        "net",
-        "io",
-        "ai",
-        "app",
-        "dev",
-        "co",
-        "so",
-        "gg",
-        "tv",
-        "me",
-        "us",
-        "uk",
-        "mx",
-        "es",
-        "ar",
-        "br",
-        "cl",
-        "ca",
-        "de",
-        "fr",
-        "it",
-        "jp",
-        "au",
-        "nl",
-        "eu",
-        "shop",
-        "store",
-        "online",
-        "tech",
-        "cloud",
-        "site",
-        "xyz",
-        "info",
-        "biz",
-        "edu",
-        "gov",
-    }
-)
-
-
-@dataclass(frozen=True)
-class _BrandRule:
-    aliases: tuple[str, ...]
-    domain: str
-    is_online: bool
-    reason: str
-
-
-# Curated online merchants, SaaS, streaming, marketplaces, and digital apps
-_ONLINE_BRANDS: tuple[_BrandRule, ...] = (
-    # E-commerce & Marketplaces
-    _BrandRule(("amazon web services", "aws"), "aws.amazon.com", True, "Cloud service"),
-    _BrandRule(
-        ("amazon prime", "prime video"), "primevideo.com", True, "Online subscription"
-    ),
-    _BrandRule(("amazon", "amzn"), "amazon.com", True, "Online marketplace"),
-    _BrandRule(
-        ("mercado libre", "mercadolibre", "meli"),
-        "mercadolibre.com",
-        True,
-        "Online marketplace",
-    ),
-    _BrandRule(
-        ("mercado pago", "mercadopago"), "mercadopago.com", True, "Digital payments"
-    ),
-    _BrandRule(
-        ("aliexpress", "ali express"), "aliexpress.com", True, "Online marketplace"
-    ),
-    _BrandRule(("shein",), "shein.com", True, "Online retailer"),
-    _BrandRule(("temu",), "temu.com", True, "Online marketplace"),
-    _BrandRule(("ebay",), "ebay.com", True, "Online marketplace"),
-    _BrandRule(("etsy",), "etsy.com", True, "Online marketplace"),
-    _BrandRule(("shopify",), "shopify.com", True, "Online commerce platform"),
-    _BrandRule(
-        (
-            "app store",
-            "apple.com/bill",
-            "itunes",
-            "icloud",
-            "apple one",
-            "apple music",
-            "apple tv",
-        ),
-        "apple.com",
-        True,
-        "Apple digital services",
-    ),
-    _BrandRule(
-        ("google play", "google one", "google workspace", "google cloud", "gcp"),
-        "google.com",
-        True,
-        "Google digital services",
-    ),
-    _BrandRule(
-        ("steam", "steampowered"), "steampowered.com", True, "Digital game store"
-    ),
-    _BrandRule(
-        ("playstation", "psn", "ps store"),
-        "playstation.com",
-        True,
-        "Digital gaming store",
-    ),
-    _BrandRule(("xbox", "game pass"), "xbox.com", True, "Digital gaming service"),
-    _BrandRule(
-        ("nintendo eshop", "nintendo"), "nintendo.com", True, "Digital gaming store"
-    ),
-    _BrandRule(("epic games",), "epicgames.com", True, "Digital game store"),
-    _BrandRule(("ticketmaster",), "ticketmaster.com", True, "Online ticketing"),
-    _BrandRule(("stubhub",), "stubhub.com", True, "Online ticketing"),
-    # Streaming, Media & Digital Subscriptions
-    _BrandRule(("netflix",), "netflix.com", True, "Streaming subscription"),
-    _BrandRule(("spotify",), "spotify.com", True, "Music streaming subscription"),
-    _BrandRule(
-        ("youtube", "youtube premium", "youtube music"),
-        "youtube.com",
-        True,
-        "Streaming subscription",
-    ),
-    _BrandRule(
-        ("disney+", "disney plus", "disneyplus"),
-        "disneyplus.com",
-        True,
-        "Streaming subscription",
-    ),
-    _BrandRule(("hbo max", "hbo", "max"), "max.com", True, "Streaming subscription"),
-    _BrandRule(("hulu",), "hulu.com", True, "Streaming subscription"),
-    _BrandRule(("crunchyroll",), "crunchyroll.com", True, "Streaming subscription"),
-    _BrandRule(("twitch",), "twitch.tv", True, "Online streaming platform"),
-    _BrandRule(("audible",), "audible.com", True, "Digital audiobooks"),
-    _BrandRule(("kindle",), "amazon.com", True, "Digital books"),
-    _BrandRule(("patreon",), "patreon.com", True, "Online creator platform"),
-    _BrandRule(("substack",), "substack.com", True, "Online newsletter subscription"),
-    _BrandRule(("medium",), "medium.com", True, "Online publication"),
-    _BrandRule(("duolingo",), "duolingo.com", True, "Online learning app"),
-    _BrandRule(("coursera",), "coursera.org", True, "Online learning platform"),
-    _BrandRule(("udemy",), "udemy.com", True, "Online learning platform"),
-    _BrandRule(("platzi",), "platzi.com", True, "Online learning platform"),
-    _BrandRule(("strava",), "strava.com", True, "Fitness subscription app"),
-    _BrandRule(
-        ("paramount+", "paramount plus"),
-        "paramountplus.com",
-        True,
-        "Streaming subscription",
-    ),
-    _BrandRule(("vix", "vix+"), "vix.com", True, "Streaming subscription"),
-    # AI, Dev, Cloud & SaaS
-    _BrandRule(("openai", "chatgpt"), "openai.com", True, "AI software subscription"),
-    _BrandRule(("anthropic", "claude"), "claude.ai", True, "AI software subscription"),
-    _BrandRule(("cursor",), "cursor.com", True, "Developer software subscription"),
-    _BrandRule(("github",), "github.com", True, "Developer platform"),
-    _BrandRule(("gitlab",), "gitlab.com", True, "Developer platform"),
-    _BrandRule(("vercel",), "vercel.com", True, "Cloud hosting"),
-    _BrandRule(("netlify",), "netlify.com", True, "Cloud hosting"),
-    _BrandRule(("cloudflare",), "cloudflare.com", True, "Cloud infrastructure"),
-    _BrandRule(
-        ("digitalocean", "digital ocean"),
-        "digitalocean.com",
-        True,
-        "Cloud infrastructure",
-    ),
-    _BrandRule(("heroku",), "heroku.com", True, "Cloud hosting"),
-    _BrandRule(("supabase",), "supabase.com", True, "Cloud database service"),
-    _BrandRule(("railway",), "railway.app", True, "Cloud hosting"),
-    _BrandRule(("render",), "render.com", True, "Cloud hosting"),
-    _BrandRule(("hetzner",), "hetzner.com", True, "Cloud hosting"),
-    _BrandRule(("figma",), "figma.com", True, "Design SaaS"),
-    _BrandRule(("notion",), "notion.so", True, "Productivity SaaS"),
-    _BrandRule(("linear",), "linear.app", True, "Productivity SaaS"),
-    _BrandRule(("slack",), "slack.com", True, "Communication SaaS"),
-    _BrandRule(("zoom",), "zoom.us", True, "Video conferencing SaaS"),
-    _BrandRule(("dropbox",), "dropbox.com", True, "Cloud storage"),
-    _BrandRule(("1password",), "1password.com", True, "Password manager SaaS"),
-    _BrandRule(("bitwarden",), "bitwarden.com", True, "Password manager SaaS"),
-    _BrandRule(("adobe", "creative cloud"), "adobe.com", True, "Software subscription"),
-    _BrandRule(("canva",), "canva.com", True, "Design SaaS"),
-    _BrandRule(
-        ("microsoft 365", "office 365", "microsoft"),
-        "microsoft.com",
-        True,
-        "Software subscription",
-    ),
-    _BrandRule(("godaddy",), "godaddy.com", True, "Domain registrar"),
-    _BrandRule(("namecheap",), "namecheap.com", True, "Domain registrar"),
-    _BrandRule(("porkbun",), "porkbun.com", True, "Domain registrar"),
-    _BrandRule(("hostinger",), "hostinger.com", True, "Web hosting"),
-    _BrandRule(("stripe",), "stripe.com", True, "Online payments"),
-    _BrandRule(("paypal",), "paypal.com", True, "Online payments"),
-    _BrandRule(("wise", "transferwise"), "wise.com", True, "Online money transfer"),
-    _BrandRule(("revolut",), "revolut.com", True, "Digital banking"),
-    _BrandRule(("starlink",), "starlink.com", True, "Internet subscription"),
-    _BrandRule(("nordvpn",), "nordvpn.com", True, "VPN subscription"),
-    _BrandRule(
-        ("proton", "protonmail", "protonvpn"), "proton.me", True, "Online privacy suite"
-    ),
-    _BrandRule(("x premium", "twitter"), "x.com", True, "Online platform"),
-    _BrandRule(("linkedin",), "linkedin.com", True, "Online platform"),
-    # Delivery, Mobility & Travel Apps
-    _BrandRule(("uber eats", "ubereats"), "ubereats.com", True, "Food delivery app"),
-    _BrandRule(("uber",), "uber.com", True, "Ride-hailing app"),
-    _BrandRule(("didi food", "didifood"), "didi-food.com", True, "Food delivery app"),
-    _BrandRule(("didi",), "didiglobal.com", True, "Ride-hailing app"),
-    _BrandRule(("rappi",), "rappi.com", True, "Delivery app"),
-    _BrandRule(("doordash", "door dash"), "doordash.com", True, "Food delivery app"),
-    _BrandRule(("instacart",), "instacart.com", True, "Grocery delivery app"),
-    _BrandRule(("grubhub",), "grubhub.com", True, "Food delivery app"),
-    _BrandRule(("postmates",), "postmates.com", True, "Delivery app"),
-    _BrandRule(("lyft",), "lyft.com", True, "Ride-hailing app"),
-    _BrandRule(("cabify",), "cabify.com", True, "Ride-hailing app"),
-    _BrandRule(("indrive", "indriver"), "indrive.com", True, "Ride-hailing app"),
-    _BrandRule(("airbnb",), "airbnb.com", True, "Online lodging marketplace"),
-    _BrandRule(
-        ("booking", "booking.com"), "booking.com", True, "Online travel platform"
-    ),
-    _BrandRule(("expedia",), "expedia.com", True, "Online travel platform"),
-    _BrandRule(("despegar",), "despegar.com", True, "Online travel platform"),
-    _BrandRule(("kavak",), "kavak.com", True, "Online auto marketplace"),
-    _BrandRule(("nu", "nubank"), "nu.com.mx", True, "Digital bank"),
-)
-
-# Curated physical retail, grocery, restaurant, pharmacy, gas, cinema, and gym chains
-_PHYSICAL_BRANDS: tuple[_BrandRule, ...] = (
-    # Supermarkets & Wholesale
-    _BrandRule(("costco",), "costco.com", False, "Wholesale warehouse club"),
-    _BrandRule(
-        ("walmart express", "superama"), "walmart.com.mx", False, "Supermarket chain"
-    ),
-    _BrandRule(("walmart", "wal-mart"), "walmart.com", False, "Supermarket chain"),
-    _BrandRule(
-        ("sam's club", "sams club", "sams"),
-        "samsclub.com",
-        False,
-        "Wholesale warehouse club",
-    ),
-    _BrandRule(("soriana",), "soriana.com", False, "Supermarket chain"),
-    _BrandRule(
-        ("chedraui", "selecto chedraui"), "chedraui.com.mx", False, "Supermarket chain"
-    ),
-    _BrandRule(
-        ("la comer", "lacomer", "fresko", "city market"),
-        "lacomer.com.mx",
-        False,
-        "Supermarket chain",
-    ),
-    _BrandRule(("h-e-b", "heb"), "heb.com", False, "Supermarket chain"),
-    _BrandRule(
-        ("bodega aurrera", "aurrera"),
-        "bodegaaurrera.com.mx",
-        False,
-        "Supermarket chain",
-    ),
-    _BrandRule(("target",), "target.com", False, "Retail department store"),
-    _BrandRule(("kroger",), "kroger.com", False, "Supermarket chain"),
-    _BrandRule(
-        ("trader joe's", "trader joes"), "traderjoes.com", False, "Grocery store chain"
-    ),
-    _BrandRule(("whole foods",), "wholefoodsmarket.com", False, "Grocery store chain"),
-    _BrandRule(("aldi",), "aldi.us", False, "Supermarket chain"),
-    _BrandRule(("lidl",), "lidl.com", False, "Supermarket chain"),
-    _BrandRule(("carrefour",), "carrefour.com", False, "Supermarket chain"),
-    _BrandRule(("mercadona",), "mercadona.es", False, "Supermarket chain"),
-    # Convenience & Pharmacy
-    _BrandRule(("oxxo gas",), "oxxogas.com", False, "Gas station chain"),
-    _BrandRule(("oxxo",), "oxxo.com", False, "Convenience store chain"),
-    _BrandRule(
-        ("7-eleven", "7 eleven", "seven eleven"),
-        "7-eleven.com",
-        False,
-        "Convenience store chain",
-    ),
-    _BrandRule(("circle k",), "circlek.com", False, "Convenience store chain"),
-    _BrandRule(
-        ("farmacias guadalajara", "farmacia guadalajara"),
-        "farmaciasguadalajara.com",
-        False,
-        "Pharmacy chain",
-    ),
-    _BrandRule(
-        ("farmacias del ahorro", "farmacia del ahorro"),
-        "fahorro.com",
-        False,
-        "Pharmacy chain",
-    ),
-    _BrandRule(
-        ("farmacia benavides", "farmacias benavides", "benavides"),
-        "benavides.com.mx",
-        False,
-        "Pharmacy chain",
-    ),
-    _BrandRule(
-        ("farmacias similares", "farmacia similares", "dr simi"),
-        "farmaciasdesimilares.com",
-        False,
-        "Pharmacy chain",
-    ),
-    _BrandRule(
-        ("farmacia san pablo", "farmacias san pablo", "san pablo"),
-        "farmaciasanpablo.com.mx",
-        False,
-        "Pharmacy chain",
-    ),
-    _BrandRule(("cvs", "cvs pharmacy"), "cvs.com", False, "Pharmacy chain"),
-    _BrandRule(("walgreens",), "walgreens.com", False, "Pharmacy chain"),
-    # Coffee, Fast Food & Restaurants
-    _BrandRule(("starbucks",), "starbucks.com", False, "Coffeehouse chain"),
-    _BrandRule(("caffenio",), "caffenio.com", False, "Coffeehouse chain"),
-    _BrandRule(
-        ("cielito querido",), "cielitoquerido.com.mx", False, "Coffeehouse chain"
-    ),
-    _BrandRule(
-        ("punta del cielo",), "puntadelcielo.com.mx", False, "Coffeehouse chain"
-    ),
-    _BrandRule(("tim hortons",), "timhortons.com", False, "Coffeehouse chain"),
-    _BrandRule(
-        ("dunkin", "dunkin donuts"), "dunkindonuts.com", False, "Coffee & bakery chain"
-    ),
-    _BrandRule(("krispy kreme",), "krispykreme.com", False, "Bakery & coffee chain"),
-    _BrandRule(("el globo",), "elglobo.com.mx", False, "Bakery chain"),
-    _BrandRule(
-        ("mcdonald's", "mcdonalds", "mc donalds"),
-        "mcdonalds.com",
-        False,
-        "Fast food restaurant",
-    ),
-    _BrandRule(("burger king",), "bk.com", False, "Fast food restaurant"),
-    _BrandRule(
-        ("kfc", "kentucky fried chicken"), "kfc.com", False, "Fast food restaurant"
-    ),
-    _BrandRule(("subway",), "subway.com", False, "Fast food restaurant"),
-    _BrandRule(
-        ("domino's", "dominos", "dominos pizza"), "dominos.com", False, "Pizza chain"
-    ),
-    _BrandRule(("little caesars",), "littlecaesars.com", False, "Pizza chain"),
-    _BrandRule(("pizza hut",), "pizzahut.com", False, "Pizza chain"),
-    _BrandRule(("taco bell",), "tacobell.com", False, "Fast food restaurant"),
-    _BrandRule(("chipotle",), "chipotle.com", False, "Fast casual restaurant"),
-    _BrandRule(
-        ("chick-fil-a", "chick fil a"), "chick-fil-a.com", False, "Fast food restaurant"
-    ),
-    _BrandRule(("wendy's", "wendys"), "wendys.com", False, "Fast food restaurant"),
-    _BrandRule(("shake shack",), "shakeshack.com", False, "Fast casual restaurant"),
-    _BrandRule(("carl's jr", "carls jr"), "carlsjr.com", False, "Fast food restaurant"),
-    _BrandRule(("five guys",), "fiveguys.com", False, "Fast casual restaurant"),
-    _BrandRule(("popeyes",), "popeyes.com", False, "Fast food restaurant"),
-    _BrandRule(("panda express",), "pandaexpress.com", False, "Fast casual restaurant"),
-    _BrandRule(("wingstop",), "wingstop.com", False, "Restaurant chain"),
-    _BrandRule(
-        ("buffalo wild wings",), "buffalowildwings.com", False, "Restaurant chain"
-    ),
-    _BrandRule(("chili's", "chilis"), "chilis.com", False, "Restaurant chain"),
-    _BrandRule(("applebee's", "applebees"), "applebees.com", False, "Restaurant chain"),
-    _BrandRule(("vips",), "vips.com.mx", False, "Restaurant chain"),
-    _BrandRule(("toks",), "toks.com.mx", False, "Restaurant chain"),
-    _BrandRule(
-        ("sanborns",), "sanborns.com.mx", False, "Department store & restaurant"
-    ),
-    _BrandRule(
-        ("italianni's", "italiannis"), "italiannis.com.mx", False, "Restaurant chain"
-    ),
-    _BrandRule(("sonora grill",), "sonoragrill.com.mx", False, "Restaurant chain"),
-    _BrandRule(
-        ("la casa de tono", "casa de tono"),
-        "lacasadetono.com.mx",
-        False,
-        "Restaurant chain",
-    ),
-    _BrandRule(("ihop",), "ihop.com", False, "Restaurant chain"),
-    _BrandRule(("denny's", "dennys"), "dennys.com", False, "Restaurant chain"),
-    # Department, Home, Apparel & Specialty Retail
-    _BrandRule(("liverpool",), "liverpool.com.mx", False, "Department store"),
-    _BrandRule(
-        ("palacio de hierro", "el palacio de hierro"),
-        "elpalaciodehierro.com",
-        False,
-        "Department store",
-    ),
-    _BrandRule(("sears",), "sears.com.mx", False, "Department store"),
-    _BrandRule(("coppel",), "coppel.com", False, "Department store"),
-    _BrandRule(("elektra",), "elektra.mx", False, "Retail store"),
-    _BrandRule(("suburbia",), "suburbia.com.mx", False, "Apparel department store"),
-    _BrandRule(
-        ("home depot", "the home depot"),
-        "homedepot.com",
-        False,
-        "Home improvement store",
-    ),
-    _BrandRule(("lowe's", "lowes"), "lowes.com", False, "Home improvement store"),
-    _BrandRule(("ikea",), "ikea.com", False, "Furniture store"),
-    _BrandRule(("zara",), "zara.com", False, "Apparel store"),
-    _BrandRule(("h&m", "h & m"), "hm.com", False, "Apparel store"),
-    _BrandRule(("uniqlo",), "uniqlo.com", False, "Apparel store"),
-    _BrandRule(
-        ("pull&bear", "pull and bear"), "pullandbear.com", False, "Apparel store"
-    ),
-    _BrandRule(("bershka",), "bershka.com", False, "Apparel store"),
-    _BrandRule(("stradivarius",), "stradivarius.com", False, "Apparel store"),
-    _BrandRule(("nike",), "nike.com", False, "Apparel & footwear store"),
-    _BrandRule(("adidas",), "adidas.com", False, "Apparel & footwear store"),
-    _BrandRule(("sephora",), "sephora.com", False, "Beauty store"),
-    _BrandRule(("miniso",), "miniso.com", False, "Variety retail store"),
-    _BrandRule(("office depot",), "officedepot.com", False, "Office supplies store"),
-    _BrandRule(
-        ("officemax", "office max"), "officemax.com.mx", False, "Office supplies store"
-    ),
-    _BrandRule(
-        ("best buy", "bestbuy"), "bestbuy.com", False, "Electronics retail store"
-    ),
-    _BrandRule(("decathlon",), "decathlon.com", False, "Sporting goods store"),
-    _BrandRule(("petco",), "petco.com", False, "Pet supplies store"),
-    _BrandRule(("autozone",), "autozone.com", False, "Auto parts store"),
-    _BrandRule(("gandhi", "librerias gandhi"), "gandhi.com.mx", False, "Bookstore"),
-    _BrandRule(("porrua", "libreria porrua"), "porrua.mx", False, "Bookstore"),
-    # Gas, Cinema & Gyms
-    _BrandRule(("pemex",), "pemex.com", False, "Gas station"),
-    _BrandRule(("shell",), "shell.com", False, "Gas station"),
-    _BrandRule(("bp", "bp gas"), "bp.com", False, "Gas station"),
-    _BrandRule(("mobil",), "mobil.com", False, "Gas station"),
-    _BrandRule(
-        ("petro-7", "petro 7", "petro7"), "petro-7.com.mx", False, "Gas station"
-    ),
-    _BrandRule(("chevron",), "chevron.com", False, "Gas station"),
-    _BrandRule(("exxon",), "exxon.com", False, "Gas station"),
-    _BrandRule(("cinepolis",), "cinepolis.com", False, "Movie theater"),
-    _BrandRule(("cinemex",), "cinemex.com", False, "Movie theater"),
-    _BrandRule(("amc", "amc theatres"), "amctheatres.com", False, "Movie theater"),
-    _BrandRule(("cinemark",), "cinemark.com", False, "Movie theater"),
-    _BrandRule(("smart fit", "smartfit"), "smartfit.com.mx", False, "Gym chain"),
-    _BrandRule(("sports world",), "sportsworld.com.mx", False, "Gym chain"),
-    _BrandRule(("planet fitness",), "planetfitness.com", False, "Gym chain"),
-    _BrandRule(("equinox",), "equinox.com", False, "Gym chain"),
-    _BrandRule(("anytime fitness",), "anytimefitness.com", False, "Gym chain"),
-)
-
-_ALL_BRANDS: tuple[_BrandRule, ...] = _ONLINE_BRANDS + _PHYSICAL_BRANDS
-
-_PHYSICAL_DOMAIN_MAP: dict[str, _BrandRule] = {
-    rule.domain: rule for rule in _PHYSICAL_BRANDS
-}
-_ONLINE_DOMAIN_MAP: dict[str, _BrandRule] = {
-    rule.domain: rule for rule in _ONLINE_BRANDS
-}
-
-# Bilingual (EN/ES) local physical business keywords
-_PHYSICAL_KEYWORDS: tuple[str, ...] = (
-    "taqueria",
-    "tacos",
-    "restaurante",
-    "restaurant",
-    "cafeteria",
-    "coffee",
-    "coffeehouse",
-    "cafe",
-    "farmacia",
-    "pharmacy",
-    "drogueria",
-    "gasolinera",
-    "gas station",
-    "estacionamiento",
-    "parking",
-    "valet",
-    "barberia",
-    "barber",
-    "peluqueria",
-    "estetica",
-    "salon",
-    "spa",
-    "lavanderia",
-    "tintoreria",
-    "laundromat",
-    "dry cleaner",
-    "taller",
-    "mecanico",
-    "vulcanizadora",
-    "autolavado",
-    "car wash",
-    "veterinaria",
-    "vet",
-    "panaderia",
-    "pasteleria",
-    "bakery",
-    "carniceria",
-    "polleria",
-    "pescaderia",
-    "fruteria",
-    "verduleria",
-    "abarrotes",
-    "miscelanea",
-    "tiendita",
-    "ferreteria",
-    "tlapaleria",
-    "hardware",
-    "papeleria",
-    "hospital",
-    "clinica",
-    "clinic",
-    "consultorio",
-    "dentista",
-    "dentist",
-    "laboratorio",
-    "optica",
-    "gimnasio",
-    "gym",
-    "crossfit",
-    "hotel",
-    "motel",
-    "hostal",
-    "supermercado",
-    "supermarket",
-    "grocery",
-    "mercado",
-    "tianguis",
-    "pizzeria",
-    "bistro",
-    "diner",
-    "cantina",
-    "cerveceria",
-    "pub",
-    "bar",
-    "fondita",
-    "fonda",
-    "loncheria",
-    "marisqueria",
-    "sushi",
-    "ramen",
-    "heladeria",
-    "neveria",
-    "paleteria",
-    "cine",
-    "teatro",
-    "museo",
-    "aeropuerto",
-    "airport",
-    "caseta",
-    "peaje",
-    "toll",
-    "plaza",
-    "mall",
-    "sucursal",
-)
-
-_ONLINE_KEYWORDS: tuple[str, ...] = (
-    "online",
-    "en linea",
-    "website",
-    "web store",
-    "e-commerce",
-    "ecommerce",
-    "saas",
-    "cloud",
-    "hosting",
-    "vpn",
-    "streaming",
-    "digital",
-    "app store",
-    "play store",
-    "software",
-)
 
 
 def _fold_text(value: str) -> str:
@@ -661,6 +184,18 @@ def build_favicon_url(domain: str | None) -> str | None:
     return (
         f"https://www.google.com/s2/favicons?domain={quote(normalized, safe='')}&sz=128"
     )
+
+
+def normalize_logo_url(raw: str | None) -> str | None:
+    """Validate and normalize a logo URL (https:// only, max 512 chars)."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 512:
+        return None
+    if not cleaned.lower().startswith("https://"):
+        return None
+    return cleaned
 
 
 def _extract_explicit_domain(name: str) -> str | None:
@@ -856,7 +391,7 @@ def _ai_is_configured() -> bool:
 
 
 def _build_ai_model() -> OpenRouterModel:
-    model_id = settings.RECURRING_DETECTION_MODEL or settings.OPENROUTER_MODEL
+    model_id = settings.PLACE_CLASSIFIER_MODEL or settings.OPENROUTER_MODEL
     return OpenRouterModel(
         model_id,
         provider=OpenRouterProvider(
@@ -918,14 +453,22 @@ async def classify_place_names(
             if len(unresolved_indices) == 1
             else AI_BULK_TIMEOUT_SECONDS
         )
-        for chunk_start in range(0, len(unresolved_indices), AI_BATCH_SIZE):
-            chunk_indices = unresolved_indices[
-                chunk_start : chunk_start + AI_BATCH_SIZE
-            ]
-            chunk_names = [names[i].strip() for i in chunk_indices]
-            ai_items = await _classify_batch_with_ai(
-                chunk_names, timeout_seconds=timeout
-            )
+        chunks = [
+            unresolved_indices[start : start + AI_BATCH_SIZE]
+            for start in range(0, len(unresolved_indices), AI_BATCH_SIZE)
+        ][:AI_MAX_BULK_BATCHES]
+        semaphore = asyncio.Semaphore(AI_MAX_CONCURRENT_BATCHES)
+
+        async def _run_chunk(chunk_indices: list[int]) -> tuple[list[int], dict[int, _AiPlaceItem]]:
+            async with semaphore:
+                chunk_names = [names[i].strip() for i in chunk_indices]
+                ai_items = await _classify_batch_with_ai(
+                    chunk_names, timeout_seconds=timeout
+                )
+                return chunk_indices, ai_items
+
+        chunk_results = await asyncio.gather(*(_run_chunk(c) for c in chunks))
+        for chunk_indices, ai_items in chunk_results:
             for local_i, global_i in enumerate(chunk_indices):
                 ai_item = ai_items.get(local_i)
                 cleaned_name = names[global_i].strip()
@@ -992,116 +535,424 @@ async def classify_place_name(
     return results[0]
 
 
+# --- Bulk scan access & atomic slot gating ---
+
+_cleanup_tasks: set[asyncio.Task] = set()
+
+
+async def has_unlimited_scans(db: AsyncSession, user: models.User) -> bool:
+    if crud.user.is_superuser(user):
+        return True
+    from app.services.entitlements import get_user_tier
+
+    tier, _ = await get_user_tier(db, user.id)
+    return has_feature(tier, FEATURE_PLACE_CLASSIFICATION)
+
+
+async def _get_usage(
+    db: AsyncSession, user: models.User
+) -> PlaceClassificationUsage | None:
+    result = await db.execute(
+        select(PlaceClassificationUsage).where(
+            PlaceClassificationUsage.owner_id == user.id
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+def _next_available_at(
+    unlimited: bool,
+    last_scan_at: datetime | None,
+    now: datetime,
+) -> datetime | None:
+    if unlimited or last_scan_at is None:
+        return None
+    if last_scan_at.tzinfo is None:
+        last_scan_at = last_scan_at.replace(tzinfo=timezone.utc)
+    candidate = last_scan_at + FREE_SCAN_COOLDOWN
+    return candidate if candidate > now else None
+
+
+def _build_access(
+    unlimited: bool,
+    last_scan_at: datetime | None,
+    now: datetime,
+) -> PlaceClassificationAccess:
+    if unlimited:
+        return PlaceClassificationAccess(
+            can_scan=True,
+            unlimited=True,
+            scans_remaining=None,
+            last_scan_at=last_scan_at,
+            next_available_at=None,
+        )
+    next_at = _next_available_at(False, last_scan_at, now)
+    can_scan = next_at is None
+    return PlaceClassificationAccess(
+        can_scan=can_scan,
+        unlimited=False,
+        scans_remaining=1 if can_scan else 0,
+        last_scan_at=last_scan_at,
+        next_available_at=next_at,
+    )
+
+
+async def get_scan_access(
+    db: AsyncSession,
+    user: models.User,
+    *,
+    now: datetime | None = None,
+) -> PlaceClassificationAccess:
+    """Return bulk place-classification access status for the current user."""
+    current = now or datetime.now(timezone.utc)
+    unlimited = await has_unlimited_scans(db, user)
+    usage = await _get_usage(db, user)
+    return _build_access(
+        unlimited,
+        usage.last_scan_at if usage is not None else None,
+        current,
+    )
+
+
+def _check_cooldown(
+    unlimited: bool,
+    usage: PlaceClassificationUsage | None,
+    now: datetime,
+) -> None:
+    if unlimited or usage is None:
+        return
+    next_at = _next_available_at(False, usage.last_scan_at, now)
+    if next_at is not None:
+        raise PlaceScanLimitError(usage.last_scan_at, next_at)
+
+
+async def check_scan_access(
+    db: AsyncSession,
+    user: models.User,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Fail fast with PlaceScanLimitError; returns whether scans are unlimited."""
+    current = now or datetime.now(timezone.utc)
+    unlimited = await has_unlimited_scans(db, user)
+    if not unlimited:
+        _check_cooldown(False, await _get_usage(db, user), current)
+    return unlimited
+
+
+def _cleanup_session() -> AbstractAsyncContextManager[AsyncSession]:
+    return async_session()
+
+
+async def _finish_scan(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    claimed_at: datetime,
+    counted: bool = False,
+    finished_at: datetime | None = None,
+    status: PlaceScanStatus = PlaceScanStatus.done,
+) -> bool:
+    now = finished_at or datetime.now(timezone.utc)
+    values: dict[str, Any] = {"status": status.value}
+    if counted:
+        values["last_scan_at"] = now
+        values["scan_count"] = PlaceClassificationUsage.scan_count + 1
+    if status == PlaceScanStatus.cancelled:
+        values["claimed_at"] = now
+
+    updated = await db.execute(
+        update(PlaceClassificationUsage)
+        .where(
+            PlaceClassificationUsage.owner_id == user_id,
+            PlaceClassificationUsage.status == PlaceScanStatus.running.value,
+            PlaceClassificationUsage.claimed_at == claimed_at,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if updated.rowcount == 0:
+        await db.rollback()
+        logger.warning("Place classification scan of user %s lost its claim", user_id)
+        return False
+    await db.commit()
+    return True
+
+
+async def _release_after_cancel(user_id: int, claimed_at: datetime) -> None:
+    async def release() -> None:
+        async with _cleanup_session() as db:
+            await _finish_scan(
+                db,
+                user_id,
+                claimed_at=claimed_at,
+                status=PlaceScanStatus.cancelled,
+            )
+
+    try:
+        await asyncio.wait_for(release(), RELEASE_TIMEOUT_S)
+    except Exception:
+        logger.exception(
+            "Could not release place classification scan of user %s", user_id
+        )
+
+
+def _release_in_background(user_id: int, claimed_at: datetime) -> None:
+    task = asyncio.create_task(_release_after_cancel(user_id, claimed_at))
+    _cleanup_tasks.add(task)
+    task.add_done_callback(_cleanup_tasks.discard)
+
+
+async def wait_for_cleanup() -> None:
+    """Await pending cancel-release tasks (e.g. on app shutdown)."""
+    if _cleanup_tasks:
+        await asyncio.gather(*_cleanup_tasks, return_exceptions=True)
+
+
+async def release_scan(db: AsyncSession, user_id: int, claimed_at: datetime) -> None:
+    """Release the scan slot after a failure without consuming the free cooldown."""
+    try:
+        await _finish_scan(db, user_id, claimed_at=claimed_at)
+    except Exception:
+        await db.rollback()
+        await _finish_scan(db, user_id, claimed_at=claimed_at)
+
+
+async def claim_scan(
+    db: AsyncSession,
+    user: models.User,
+    *,
+    unlimited: bool,
+    now: datetime | None = None,
+) -> datetime:
+    """Atomically claim the user's bulk place-classification scan slot."""
+    current = now or datetime.now(timezone.utc)
+    Usage = PlaceClassificationUsage
+    not_running = and_(
+        or_(
+            Usage.status != PlaceScanStatus.running.value,
+            Usage.claimed_at < current - STALE_CLAIM,
+        ),
+        or_(
+            Usage.status != PlaceScanStatus.cancelled.value,
+            Usage.claimed_at < current - CANCEL_COOLDOWN,
+        ),
+    )
+    cooldown_elapsed = or_(
+        Usage.last_scan_at.is_(None),
+        Usage.last_scan_at <= current - FREE_SCAN_COOLDOWN,
+    )
+    allowed = not_running if unlimited else and_(cooldown_elapsed, not_running)
+
+    stmt = (
+        insert(Usage)
+        .values(
+            owner_id=user.id,
+            status=PlaceScanStatus.running.value,
+            scan_count=0,
+            claimed_at=current,
+        )
+        .on_conflict_do_update(
+            index_elements=[Usage.owner_id],
+            set_={"status": PlaceScanStatus.running.value, "claimed_at": current},
+            where=allowed,
+        )
+        .returning(Usage.owner_id)
+    )
+    claimed = (await db.execute(stmt)).scalar_one_or_none()
+    try:
+        await db.commit()
+    except asyncio.CancelledError:
+        if claimed is not None:
+            _release_in_background(user.id, current)
+        raise
+
+    if claimed is not None:
+        return current
+
+    usage = await _get_usage(db, user)
+    if usage is not None:
+        await db.refresh(usage)
+    _check_cooldown(unlimited, usage, current)
+    if (
+        usage is not None
+        and usage.status == PlaceScanStatus.cancelled.value
+        and usage.claimed_at is not None
+    ):
+        claimed_at_val = (
+            usage.claimed_at.replace(tzinfo=timezone.utc)
+            if usage.claimed_at.tzinfo is None
+            else usage.claimed_at
+        )
+        wait = claimed_at_val + CANCEL_COOLDOWN - current
+        raise PlaceScanCooldownError(max(1, math.ceil(wait.total_seconds())))
+    raise ConflictError("A place classification scan is already running")
+
+
 async def classify_all_user_places(
     db: AsyncSession,
     user: models.User,
     *,
     apply_confident: bool = False,
     use_ai: bool = True,
+    unlimited: bool | None = None,
 ) -> PlaceClassifyAllResponse:
-    """Inspect all places owned by the user, suggesting online/physical + brand logos."""
-    stmt = select(Place).order_by(Place.name, Place.id)
-    if not crud.user.is_superuser(user):
-        stmt = stmt.filter(Place.owner_id == user.id)
-    result = await db.execute(stmt)
-    places: list[Place] = list(result.scalars().all())
+    """Inspect all places owned by the user, suggesting online/physical + brand logos.
 
-    if not places:
-        return PlaceClassifyAllResponse(
-            total=0,
-            detected_count=0,
-            unknown_count=0,
-            changes_count=0,
-            logos_found_count=0,
-            applied_count=0,
-            items=[],
+    Paid tiers scan without limit. Free users get one scan every 60 days
+    (empty accounts with 0 places do not consume the cooldown).
+    """
+    if unlimited is None:
+        unlimited = await has_unlimited_scans(db, user)
+
+    user_id = user.id
+    claimed_at = await claim_scan(db, user, unlimited=unlimited)
+
+    try:
+        stmt = (
+            select(Place)
+            .filter(Place.owner_id == user_id)
+            .order_by(Place.name, Place.id)
         )
+        result = await db.execute(stmt)
+        places: list[Place] = list(result.scalars().all())
 
-    classifications = await classify_place_names(
-        [p.name or "" for p in places],
-        use_ai=use_ai,
-        ai_timeout_seconds=AI_BULK_TIMEOUT_SECONDS,
-    )
-
-    items: list[PlaceBulkClassificationItem] = []
-    detected_count = 0
-    unknown_count = 0
-    changes_count = 0
-    logos_found_count = 0
-    applied_count = 0
-    now = datetime.now(timezone.utc)
-
-    for place, cls_result in zip(places, classifications, strict=True):
-        current_is_online = bool(place.is_online)
-        suggested_domain = cls_result.domain or place.domain
-        suggested_logo_url = cls_result.logo_url or (
-            build_favicon_url(suggested_domain) if suggested_domain else place.logo_url
-        )
-
-        is_online_changed = (
-            cls_result.status == "detected"
-            and cls_result.is_online is not None
-            and cls_result.is_online != current_is_online
-        )
-        logo_changed = bool(
-            (suggested_domain and suggested_domain != place.domain)
-            or (suggested_logo_url and suggested_logo_url != place.logo_url)
-        )
-
-        if cls_result.status == "detected":
-            detected_count += 1
-        else:
-            unknown_count += 1
-
-        if is_online_changed:
-            changes_count += 1
-        if logo_changed and suggested_logo_url:
-            logos_found_count += 1
-
-        applied = False
-        if apply_confident and (is_online_changed or logo_changed):
-            if is_online_changed and cls_result.is_online is not None:
-                place.is_online = cls_result.is_online
-            if suggested_domain and suggested_domain != place.domain:
-                place.domain = suggested_domain
-            if suggested_logo_url and suggested_logo_url != place.logo_url:
-                place.logo_url = suggested_logo_url
-            place.updated_at = now
-            applied = True
-            applied_count += 1
-
-        items.append(
-            PlaceBulkClassificationItem(
-                place_id=place.id,
-                name=place.name or "",
-                current_is_online=current_is_online,
-                current_domain=place.domain,
-                current_logo_url=place.logo_url,
-                status=cls_result.status,
-                suggested_is_online=cls_result.is_online,
-                suggested_domain=suggested_domain,
-                suggested_logo_url=suggested_logo_url,
-                confidence=cls_result.confidence,
-                source=cls_result.source,
-                reason=cls_result.reason,
-                is_online_changed=is_online_changed,
-                logo_changed=logo_changed,
-                applied=applied,
+        if not places:
+            usage = await _get_usage(db, user)
+            finished_at = datetime.now(timezone.utc)
+            await _finish_scan(
+                db, user_id, claimed_at=claimed_at, counted=False, finished_at=finished_at
             )
+            access = _build_access(
+                unlimited,
+                usage.last_scan_at if usage is not None else None,
+                finished_at,
+            )
+            return PlaceClassifyAllResponse(
+                total=0,
+                detected_count=0,
+                unknown_count=0,
+                changes_count=0,
+                logos_found_count=0,
+                applied_count=0,
+                scans_remaining=access.scans_remaining,
+                last_scan_at=access.last_scan_at,
+                next_available_at=access.next_available_at,
+                items=[],
+            )
+
+        classifications = await classify_place_names(
+            [p.name or "" for p in places],
+            use_ai=use_ai,
+            ai_timeout_seconds=AI_BULK_TIMEOUT_SECONDS,
         )
 
-    if applied_count > 0:
-        await db.commit()
+        items: list[PlaceBulkClassificationItem] = []
+        detected_count = 0
+        unknown_count = 0
+        changes_count = 0
+        logos_found_count = 0
+        applied_count = 0
+        now = datetime.now(timezone.utc)
 
-    return PlaceClassifyAllResponse(
-        total=len(places),
-        detected_count=detected_count,
-        unknown_count=unknown_count,
-        changes_count=changes_count,
-        logos_found_count=logos_found_count,
-        applied_count=applied_count,
-        items=items,
-    )
+        for place, cls_result in zip(places, classifications, strict=True):
+            current_is_online = bool(place.is_online)
+            current_domain = place.domain
+            current_logo_url = place.logo_url
+            suggested_domain = cls_result.domain or current_domain
+            suggested_logo_url = cls_result.logo_url or (
+                build_favicon_url(suggested_domain)
+                if suggested_domain
+                else current_logo_url
+            )
+
+            is_online_changed = (
+                cls_result.status == "detected"
+                and cls_result.is_online is not None
+                and cls_result.is_online != current_is_online
+            )
+            logo_changed = bool(
+                (suggested_domain and suggested_domain != current_domain)
+                or (suggested_logo_url and suggested_logo_url != current_logo_url)
+            )
+
+            if cls_result.status == "detected":
+                detected_count += 1
+            else:
+                unknown_count += 1
+
+            if is_online_changed:
+                changes_count += 1
+            if logo_changed and suggested_logo_url:
+                logos_found_count += 1
+
+            applied = False
+            if apply_confident and (is_online_changed or logo_changed):
+                if is_online_changed and cls_result.is_online is not None:
+                    place.is_online = cls_result.is_online
+                if suggested_domain and suggested_domain != current_domain:
+                    place.domain = suggested_domain
+                if suggested_logo_url and suggested_logo_url != current_logo_url:
+                    place.logo_url = suggested_logo_url
+                place.updated_at = now
+                applied = True
+                applied_count += 1
+
+            items.append(
+                PlaceBulkClassificationItem(
+                    place_id=place.id,
+                    name=place.name or "",
+                    current_is_online=current_is_online,
+                    current_domain=current_domain,
+                    current_logo_url=current_logo_url,
+                    status=cls_result.status,
+                    suggested_is_online=cls_result.is_online,
+                    suggested_domain=suggested_domain,
+                    suggested_logo_url=suggested_logo_url,
+                    confidence=cls_result.confidence,
+                    source=cls_result.source,
+                    reason=cls_result.reason,
+                    is_online_changed=is_online_changed,
+                    logo_changed=logo_changed,
+                    applied=applied,
+                )
+            )
+
+        finished_at = datetime.now(timezone.utc)
+        saved = await _finish_scan(
+            db,
+            user_id,
+            claimed_at=claimed_at,
+            counted=True,
+            finished_at=finished_at,
+        )
+        if not saved:
+            raise ConflictError("Another scan took over; this result was not saved")
+
+        if applied_count > 0:
+            await invalidate_user_cache(user_id)
+
+        access = _build_access(unlimited, finished_at, finished_at)
+        return PlaceClassifyAllResponse(
+            total=len(places),
+            detected_count=detected_count,
+            unknown_count=unknown_count,
+            changes_count=changes_count,
+            logos_found_count=logos_found_count,
+            applied_count=applied_count,
+            scans_remaining=access.scans_remaining,
+            last_scan_at=access.last_scan_at,
+            next_available_at=access.next_available_at,
+            items=items,
+        )
+    except asyncio.CancelledError:
+        _release_in_background(user_id, claimed_at)
+        raise
+    except ConflictError:
+        raise
+    except BaseException:
+        await release_scan(db, user_id, claimed_at)
+        raise
 
 
 async def bulk_update_places(
@@ -1120,6 +971,7 @@ async def bulk_update_places(
     is_super = crud.user.is_superuser(user)
     now = datetime.now(timezone.utc)
     updated_places: list[Place] = []
+    updated_ids: set[int] = set()
 
     for item in updates:
         place = places_by_id.get(item.id)
@@ -1148,19 +1000,24 @@ async def bulk_update_places(
                     changed = True
 
         if "logo_url" in fields_set:
-            cleaned_logo = item.logo_url.strip() if item.logo_url else None
+            cleaned_logo = normalize_logo_url(item.logo_url)
             if place.logo_url != cleaned_logo:
                 place.logo_url = cleaned_logo
                 changed = True
 
         if changed:
             place.updated_at = now
-            updated_places.append(place)
+            if place.id not in updated_ids:
+                updated_ids.add(place.id)
+                updated_places.append(place)
 
     if updated_places:
         await db.commit()
         for place in updated_places:
             await db.refresh(place)
+        owner_ids = {p.owner_id for p in updated_places if p.owner_id is not None}
+        for owner_id in owner_ids:
+            await invalidate_user_cache(owner_id)
 
     return PlaceBulkUpdateResponse(
         updated_count=len(updated_places),

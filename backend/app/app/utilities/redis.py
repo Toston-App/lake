@@ -190,7 +190,7 @@ async def get_recap_status(user_id: int, year: int) -> dict | None:
 # ==================== Dashboard Cache Functions ====================
 
 # Removed `"comparison"` since this is not used for v3 migration but could be helpful for future features.
-CACHE_PREFIXES = ["charts", "summary"]
+CACHE_PREFIXES = ["charts", "summary", "places_analytics"]
 CACHE_TTL = 60 * 60 * 24 * 7  # 7 days in seconds
 
 

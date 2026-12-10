@@ -460,3 +460,31 @@ class TestUnassignedExpensesAnalytics:
         assert data["transaction_count"] == 0
         assert data["total_spent"] == 0.0
         assert data["transactions"] == []
+
+    async def test_bounded_range_over_120_months_still_returns_timeline(
+        self, client: AsyncClient, db_session: AsyncSession, test_user
+    ):
+        place = await create_test_place(
+            db_session, owner_id=test_user.id, name="Spotify", is_online=True
+        )
+
+        await create_test_expense(
+            db_session,
+            owner_id=test_user.id,
+            amount=15.0,
+            expense_date=date(2020, 6, 10),
+            description="Spotify",
+            place_id=place.id,
+        )
+
+        # > 120 months span
+        params = {"start_date": "2010-01-01", "end_date": "2026-12-31"}
+        overview = await client.get(f"{PREFIX}/analytics", params=params)
+        assert overview.status_code == 200
+        assert len(overview.json()["timeline"]) == 1
+        assert overview.json()["timeline"][0]["bucket"] == "2020-06-01"
+
+        detail = await client.get(f"{PREFIX}/{place.id}/analytics", params=params)
+        assert detail.status_code == 200
+        assert len(detail.json()["timeline"]) == 1
+        assert detail.json()["timeline"][0]["bucket"] == "2020-06-01"

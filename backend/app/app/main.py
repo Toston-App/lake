@@ -126,11 +126,15 @@ async def shutdown_event():
     """Cleanup on shutdown"""
     logger.info("👋 Shutting down application...")
 
-    # Release recurring scans cancelled just before shutdown, so they don't
+    # Release scans cancelled just before shutdown, so they don't
     # show as running until their claim goes stale.
+    from app.services.place_classifier import (
+        wait_for_cleanup as wait_for_place_cleanup,
+    )
     from app.services.recurring_detection import wait_for_cleanup
 
     await wait_for_cleanup()
+    await wait_for_place_cleanup()
 
     stack = getattr(app.state, "mcp_stack", None)
     if stack is not None:

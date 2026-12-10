@@ -10,6 +10,7 @@ from app import crud, models, schemas
 from app.services import place_classifier as place_classifier_service
 from app.services import recurring as recurring_service
 from app.services.errors import DomainError, NotFoundError, PermissionDeniedError
+from app.utilities.redis import invalidate_user_cache
 
 
 async def list_categories(
@@ -51,8 +52,10 @@ async def update_category(
     category_in: schemas.CategoryUpdate,
 ):
     category = await get_category(db, user, category_id)
+    owner_id = category.owner_id
     category_in.updated_at = datetime.now(timezone.utc)
     await crud.category.update(db=db, db_obj=category, obj_in=category_in)
+    await invalidate_user_cache(owner_id)
     # CRUDBase.update() commits and refreshes the scalar fields, which expires
     # relationships. Re-fetch with get_category() so response serialization
     # never attempts the Category.subcategories lazy="raise_on_sql" loader.
@@ -61,6 +64,7 @@ async def update_category(
 
 async def delete_category(db: AsyncSession, user: models.User, category_id: int):
     category = await get_category(db, user, category_id)
+    owner_id = category.owner_id
     if category.is_income:
         raise DomainError("This item cannot be deleted")
     # Deleting a category also deletes its subcategories.
@@ -72,6 +76,7 @@ async def delete_category(db: AsyncSession, user: models.User, category_id: int)
     await recurring_service.pause_for_deleted(db, "category", [category_id])
     await recurring_service.pause_for_deleted(db, "subcategory", list(subcategory_ids))
     await crud.category.remove(db=db, id=category_id)
+    await invalidate_user_cache(owner_id)
 
 
 async def list_subcategories(
@@ -113,16 +118,21 @@ async def update_subcategory(
     subcategory_in: schemas.SubcategoryUpdate,
 ):
     subcategory = await get_subcategory(db, user, subcategory_id)
+    owner_id = subcategory.owner_id
     subcategory_in.updated_at = datetime.now(timezone.utc)
-    return await crud.subcategory.update(
+    updated = await crud.subcategory.update(
         db=db, db_obj=subcategory, obj_in=subcategory_in
     )
+    await invalidate_user_cache(owner_id)
+    return updated
 
 
 async def delete_subcategory(db: AsyncSession, user: models.User, subcategory_id: int):
-    await get_subcategory(db, user, subcategory_id)
+    subcategory = await get_subcategory(db, user, subcategory_id)
+    owner_id = subcategory.owner_id
     await recurring_service.pause_for_deleted(db, "subcategory", [subcategory_id])
     await crud.subcategory.remove(db=db, id=subcategory_id)
+    await invalidate_user_cache(owner_id)
 
 
 async def list_places(
@@ -145,16 +155,22 @@ async def get_place(db: AsyncSession, user: models.User, place_id: int):
 
 
 async def create_place(
-    db: AsyncSession, user: models.User, place_in: schemas.PlaceCreate
+    db: AsyncSession,
+    user: models.User,
+    place_in: schemas.PlaceCreate,
+    *,
+    use_ai: bool = True,
 ):
     payload = place_in.model_copy()
 
     if payload.domain is not None:
         payload.domain = place_classifier_service.normalize_domain(payload.domain)
+    if payload.logo_url is not None:
+        payload.logo_url = place_classifier_service.normalize_logo_url(payload.logo_url)
 
     if payload.is_online is None:
         classification = await place_classifier_service.classify_place_name(
-            payload.name, use_ai=True
+            payload.name, use_ai=use_ai
         )
         payload.is_online = (
             classification.is_online
@@ -179,7 +195,9 @@ async def create_place(
     if payload.domain and not payload.logo_url:
         payload.logo_url = place_classifier_service.build_favicon_url(payload.domain)
 
-    return await crud.place.create_with_owner(db=db, obj_in=payload, owner_id=user.id)
+    place = await crud.place.create_with_owner(db=db, obj_in=payload, owner_id=user.id)
+    await invalidate_user_cache(user.id)
+    return place
 
 
 async def update_place(
@@ -201,13 +219,18 @@ async def update_place(
             update_data["logo_url"] = place_classifier_service.build_favicon_url(
                 normalized_domain
             )
-    elif "logo_url" in update_data and update_data["logo_url"] is not None:
-        update_data["logo_url"] = update_data["logo_url"].strip() or None
+    if "logo_url" in update_data and update_data["logo_url"] is not None:
+        update_data["logo_url"] = place_classifier_service.normalize_logo_url(
+            update_data["logo_url"]
+        )
 
-    return await crud.place.update(db=db, db_obj=place, obj_in=update_data)
+    updated = await crud.place.update(db=db, db_obj=place, obj_in=update_data)
+    await invalidate_user_cache(place.owner_id)
+    return updated
 
 
 async def delete_place(db: AsyncSession, user: models.User, place_id: int):
-    await get_place(db, user, place_id)
+    place = await get_place(db, user, place_id)
     await recurring_service.pause_for_deleted(db, "place", [place_id])
     await crud.place.remove(db=db, id=place_id)
+    await invalidate_user_cache(place.owner_id)

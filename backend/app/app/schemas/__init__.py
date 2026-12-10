@@ -123,6 +123,7 @@ from .place import (
     PlaceCategoryBreakdown,
     PlaceChannelSplit,
     PlaceChannelStats,
+    PlaceClassificationAccess,
     PlaceClassificationResult,
     PlaceClassifyAllRequest,
     PlaceClassifyAllResponse,

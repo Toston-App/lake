@@ -1,15 +1,33 @@
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _validate_logo_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 512:
+        raise ValueError("logo_url must be at most 512 characters")
+    if not cleaned.lower().startswith("https://"):
+        raise ValueError("logo_url must use the https:// scheme")
+    return cleaned
 
 
 # Shared properties
 class PlaceBase(BaseModel):
     name: str | None = None
     is_online: bool | None = None
-    domain: str | None = None
-    logo_url: str | None = None
+    domain: str | None = Field(default=None, max_length=255)
+    logo_url: str | None = Field(default=None, max_length=512)
+
+    @field_validator("logo_url")
+    @classmethod
+    def validate_logo_url(cls, value: str | None) -> str | None:
+        return _validate_logo_url(value)
 
 
 # Properties to receive on place creation
@@ -91,6 +109,14 @@ class PlaceBulkClassificationItem(BaseModel):
     applied: bool = False
 
 
+class PlaceClassificationAccess(BaseModel):
+    can_scan: bool
+    unlimited: bool
+    scans_remaining: int | None = None
+    last_scan_at: datetime | None = None
+    next_available_at: datetime | None = None
+
+
 class PlaceClassifyAllResponse(BaseModel):
     total: int
     detected_count: int
@@ -98,18 +124,26 @@ class PlaceClassifyAllResponse(BaseModel):
     changes_count: int
     logos_found_count: int
     applied_count: int
+    scans_remaining: int | None = None
+    last_scan_at: datetime | None = None
+    next_available_at: datetime | None = None
     items: list[PlaceBulkClassificationItem]
 
 
 class PlaceBulkUpdateItem(BaseModel):
     id: int
     is_online: bool | None = None
-    domain: str | None = None
-    logo_url: str | None = None
+    domain: str | None = Field(default=None, max_length=255)
+    logo_url: str | None = Field(default=None, max_length=512)
+
+    @field_validator("logo_url")
+    @classmethod
+    def validate_logo_url(cls, value: str | None) -> str | None:
+        return _validate_logo_url(value)
 
 
 class PlaceBulkUpdateRequest(BaseModel):
-    updates: list[PlaceBulkUpdateItem]
+    updates: list[PlaceBulkUpdateItem] = Field(..., max_length=500)
 
 
 class PlaceBulkUpdateResponse(BaseModel):

@@ -35,6 +35,9 @@ from app.schemas.place import (
 )
 from app.services import catalog as catalog_service
 from app.services.errors import DomainError, NotFoundError
+from app.utilities.redis import get_cached, store_cached
+
+PLACES_CACHE_PREFIX = "places_analytics"
 
 DAILY_GRANULARITY_MAX_DAYS = 45
 MAX_FILLED_MONTH_BUCKETS = 120
@@ -217,6 +220,10 @@ async def get_places_analytics(
     await _require_account(db, user, account_id)
 
     owner_id = user.id
+    cache_key = f"{start_date or 'all'}:{end_date or 'all'}:acc:{account_id or 'all'}"
+    cached = await get_cached(PLACES_CACHE_PREFIX, owner_id, "overview", cache_key)
+    if cached:
+        return PlacesAnalyticsResponse.model_validate(cached)
 
     # 1. Fetch all places owned by user
     places_result = await db.execute(
@@ -225,21 +232,52 @@ async def get_places_analytics(
     user_places: list[Place] = list(places_result.scalars().all())
     places_by_id = {p.id: p for p in user_places}
 
-    # 2. Aggregate expenses by place_id (including place_id IS NULL for unassigned spend)
+    # 2. Aggregate expenses by place_id (merging current + previous period in 1 scan when bounded)
     expense_conds = _expense_filters(owner_id, start_date, end_date, account_id)
-    expense_agg_rows = await db.execute(
-        select(
-            Expense.place_id,
-            func.coalesce(func.sum(Expense.amount), 0.0).label("total_spent"),
-            func.count(Expense.id).label("tx_count"),
-            func.min(Expense.amount).label("min_amount"),
-            func.max(Expense.amount).label("max_amount"),
-            func.min(Expense.date).label("first_date"),
-            func.max(Expense.date).label("last_date"),
+    prev_expense_by_place: dict[int, float] | None = None
+
+    if period.previous_start_date and period.previous_end_date and start_date and end_date:
+        combined_conds = _expense_filters(
+            owner_id, period.previous_start_date, end_date, account_id
         )
-        .where(and_(*expense_conds))
-        .group_by(Expense.place_id)
-    )
+        cur_filter = and_(Expense.date >= start_date, Expense.date <= end_date)
+        prev_filter = and_(
+            Expense.date >= period.previous_start_date,
+            Expense.date <= period.previous_end_date,
+        )
+        expense_agg_rows = await db.execute(
+            select(
+                Expense.place_id,
+                func.coalesce(func.sum(Expense.amount).filter(cur_filter), 0.0).label(
+                    "total_spent"
+                ),
+                func.count(Expense.id).filter(cur_filter).label("tx_count"),
+                func.min(Expense.amount).filter(cur_filter).label("min_amount"),
+                func.max(Expense.amount).filter(cur_filter).label("max_amount"),
+                func.min(Expense.date).filter(cur_filter).label("first_date"),
+                func.max(Expense.date).filter(cur_filter).label("last_date"),
+                func.coalesce(func.sum(Expense.amount).filter(prev_filter), 0.0).label(
+                    "prev_spent"
+                ),
+            )
+            .where(and_(*combined_conds))
+            .group_by(Expense.place_id)
+        )
+        prev_expense_by_place = {}
+    else:
+        expense_agg_rows = await db.execute(
+            select(
+                Expense.place_id,
+                func.coalesce(func.sum(Expense.amount), 0.0).label("total_spent"),
+                func.count(Expense.id).label("tx_count"),
+                func.min(Expense.amount).label("min_amount"),
+                func.max(Expense.amount).label("max_amount"),
+                func.min(Expense.date).label("first_date"),
+                func.max(Expense.date).label("last_date"),
+            )
+            .where(and_(*expense_conds))
+            .group_by(Expense.place_id)
+        )
 
     expense_stats: dict[int, dict] = {}
     unassigned_spent = 0.0
@@ -248,6 +286,12 @@ async def get_places_analytics(
         pid = row.place_id
         amount = round(float(row.total_spent or 0.0), 2)
         count = int(row.tx_count or 0)
+        if prev_expense_by_place is not None and pid is not None and pid in places_by_id:
+            prev_val = round(float(row.prev_spent or 0.0), 2)
+            if prev_val > 0:
+                prev_expense_by_place[pid] = prev_val
+        if count == 0:
+            continue
         if pid is None or pid not in places_by_id:
             unassigned_spent += amount
             unassigned_transactions += count
@@ -284,115 +328,96 @@ async def get_places_analytics(
         if row.place_id in places_by_id
     }
 
-    # 4. Previous period expense sums per place (only when bounded)
-    prev_expense_by_place: dict[int, float] | None = None
-    if period.previous_start_date and period.previous_end_date:
-        prev_conds = _expense_filters(
-            owner_id,
-            period.previous_start_date,
-            period.previous_end_date,
-            account_id,
-        )
-        prev_rows = await db.execute(
+    has_tracked_expenses = bool(expense_stats)
+
+    # 4. Top category per place (skip when no tracked expenses in period)
+    top_cat_by_place: dict[int, PlaceCategoryBreakdown] = {}
+    if has_tracked_expenses:
+        cat_rows = await db.execute(
             select(
                 Expense.place_id,
-                func.coalesce(func.sum(Expense.amount), 0.0).label("total_spent"),
+                Expense.category_id,
+                Category.name.label("cat_name"),
+                Category.color.label("cat_color"),
+                Category.icon.label("cat_icon"),
+                func.coalesce(func.sum(Expense.amount), 0.0).label("cat_spent"),
+                func.count(Expense.id).label("cat_count"),
             )
-            .where(and_(*prev_conds, Expense.place_id.is_not(None)))
-            .group_by(Expense.place_id)
-        )
-        prev_expense_by_place = {
-            row.place_id: round(float(row.total_spent or 0.0), 2)
-            for row in prev_rows.all()
-            if row.place_id in places_by_id
-        }
-
-    # 5. Top category per place
-    cat_rows = await db.execute(
-        select(
-            Expense.place_id,
-            Expense.category_id,
-            Category.name.label("cat_name"),
-            Category.color.label("cat_color"),
-            Category.icon.label("cat_icon"),
-            func.coalesce(func.sum(Expense.amount), 0.0).label("cat_spent"),
-            func.count(Expense.id).label("cat_count"),
-        )
-        .outerjoin(Category, Expense.category_id == Category.id)
-        .where(and_(*expense_conds, Expense.place_id.is_not(None)))
-        .group_by(
-            Expense.place_id,
-            Expense.category_id,
-            Category.name,
-            Category.color,
-            Category.icon,
-        )
-    )
-
-    top_cat_by_place: dict[int, PlaceCategoryBreakdown] = {}
-    for row in cat_rows.all():
-        pid = row.place_id
-        if pid not in places_by_id:
-            continue
-        place_total = expense_stats.get(pid, {}).get("total_spent", 0.0)
-        cat_spent = round(float(row.cat_spent or 0.0), 2)
-        cat_count = int(row.cat_count or 0)
-        existing = top_cat_by_place.get(pid)
-        if existing is None or (cat_spent, cat_count) > (
-            existing.total_spent,
-            existing.transaction_count,
-        ):
-            top_cat_by_place[pid] = PlaceCategoryBreakdown(
-                id=row.category_id,
-                name=row.cat_name or UNCATEGORIZED_LABEL,
-                color=row.cat_color,
-                icon=row.cat_icon,
-                total_spent=cat_spent,
-                transaction_count=cat_count,
-                share_pct=_pct(cat_spent, place_total),
+            .outerjoin(Category, Expense.category_id == Category.id)
+            .where(and_(*expense_conds, Expense.place_id.is_not(None)))
+            .group_by(
+                Expense.place_id,
+                Expense.category_id,
+                Category.name,
+                Category.color,
+                Category.icon,
             )
-
-    # 6. Timeline (online vs physical over time)
-    bucket_expr = (
-        Expense.date
-        if period.granularity == "day"
-        else func.date_trunc(literal_column("'month'"), Expense.date)
-    )
-    timeline_rows = await db.execute(
-        select(
-            bucket_expr.label("bucket"),
-            Place.is_online.label("is_online"),
-            func.coalesce(func.sum(Expense.amount), 0.0).label("spent"),
-            func.count(Expense.id).label("tx_count"),
         )
-        .join(Place, Expense.place_id == Place.id)
-        .where(and_(*expense_conds, Place.owner_id == owner_id))
-        .group_by(bucket_expr, Place.is_online)
-        .order_by(bucket_expr)
-    )
 
+        for row in cat_rows.all():
+            pid = row.place_id
+            if pid not in places_by_id:
+                continue
+            place_total = expense_stats.get(pid, {}).get("total_spent", 0.0)
+            cat_spent = round(float(row.cat_spent or 0.0), 2)
+            cat_count = int(row.cat_count or 0)
+            existing = top_cat_by_place.get(pid)
+            if existing is None or (cat_spent, cat_count) > (
+                existing.total_spent,
+                existing.transaction_count,
+            ):
+                top_cat_by_place[pid] = PlaceCategoryBreakdown(
+                    id=row.category_id,
+                    name=row.cat_name or UNCATEGORIZED_LABEL,
+                    color=row.cat_color,
+                    icon=row.cat_icon,
+                    total_spent=cat_spent,
+                    transaction_count=cat_count,
+                    share_pct=_pct(cat_spent, place_total),
+                )
+
+    # 5. Timeline (online vs physical over time; skip DB query when no tracked expenses)
     timeline_map: dict[date, dict[str, float | int]] = {}
-    for row in timeline_rows.all():
-        if row.bucket is None:
-            continue
-        b_date = _to_date(row.bucket)
-        if period.granularity == "month":
-            b_date = _month_start(b_date)
-        entry = timeline_map.setdefault(
-            b_date, {"online": 0.0, "physical": 0.0, "count": 0}
+    if has_tracked_expenses:
+        bucket_expr = (
+            Expense.date
+            if period.granularity == "day"
+            else func.date_trunc(literal_column("'month'"), Expense.date)
         )
-        amount = float(row.spent or 0.0)
-        if row.is_online:
-            entry["online"] = float(entry["online"]) + amount
-        else:
-            entry["physical"] = float(entry["physical"]) + amount
-        entry["count"] = int(entry["count"]) + int(row.tx_count or 0)
+        timeline_rows = await db.execute(
+            select(
+                bucket_expr.label("bucket"),
+                Place.is_online.label("is_online"),
+                func.coalesce(func.sum(Expense.amount), 0.0).label("spent"),
+                func.count(Expense.id).label("tx_count"),
+            )
+            .join(Place, Expense.place_id == Place.id)
+            .where(and_(*expense_conds, Place.owner_id == owner_id))
+            .group_by(bucket_expr, Place.is_online)
+            .order_by(bucket_expr)
+        )
+
+        for row in timeline_rows.all():
+            if row.bucket is None:
+                continue
+            b_date = _to_date(row.bucket)
+            if period.granularity == "month":
+                b_date = _month_start(b_date)
+            entry = timeline_map.setdefault(
+                b_date, {"online": 0.0, "physical": 0.0, "count": 0}
+            )
+            amount = float(row.spent or 0.0)
+            if row.is_online:
+                entry["online"] = float(entry["online"]) + amount
+            else:
+                entry["physical"] = float(entry["physical"]) + amount
+            entry["count"] = int(entry["count"]) + int(row.tx_count or 0)
 
     timeline_points: list[PlaceTimelinePoint] = []
     if period.start_date and period.end_date:
         filled_buckets = _iter_buckets(
             period.granularity, period.start_date, period.end_date
-        )
+        ) or sorted(timeline_map.keys())
     elif timeline_map:
         sorted_keys = sorted(timeline_map.keys())
         filled_buckets = (
@@ -563,13 +588,21 @@ async def get_places_analytics(
         most_frequent_place=most_frequent,
     )
 
-    return PlacesAnalyticsResponse(
+    response = PlacesAnalyticsResponse(
         period=period.to_schema(),
         summary=summary,
         channel_split=channel_split,
         timeline=timeline_points,
         places=place_items,
     )
+    await store_cached(
+        PLACES_CACHE_PREFIX,
+        owner_id,
+        "overview",
+        cache_key,
+        response.model_dump(mode="json"),
+    )
+    return response
 
 
 async def get_place_detail_analytics(
@@ -587,6 +620,13 @@ async def get_place_detail_analytics(
     await _require_account(db, user, account_id)
 
     owner_id = place.owner_id
+    cache_key = (
+        f"{place.id}:{start_date or 'all'}:{end_date or 'all'}:acc:{account_id or 'all'}"
+    )
+    cached = await get_cached(PLACES_CACHE_PREFIX, owner_id, "detail", cache_key)
+    if cached:
+        return PlaceDetailAnalyticsResponse.model_validate(cached)
+
     all_expense_conds = _expense_filters(owner_id, start_date, end_date, account_id)
     place_expense_conds = _expense_filters(
         owner_id, start_date, end_date, account_id, place_id=place.id
@@ -603,19 +643,52 @@ async def get_place_detail_analytics(
     )
     total_tracked_spent = round(float(total_tracked_scalar or 0.0), 2)
 
-    # 2. Place summary aggregates
-    place_exp_row = (
-        await db.execute(
-            select(
-                func.coalesce(func.sum(Expense.amount), 0.0).label("total_spent"),
-                func.count(Expense.id).label("tx_count"),
-                func.min(Expense.amount).label("min_amount"),
-                func.max(Expense.amount).label("max_amount"),
-                func.min(Expense.date).label("first_date"),
-                func.max(Expense.date).label("last_date"),
-            ).where(and_(*place_expense_conds))
+    # 2. Place summary aggregates (merged with previous period when bounded)
+    previous_spent: float | None = None
+    if period.previous_start_date and period.previous_end_date and start_date and end_date:
+        combined_place_conds = _expense_filters(
+            owner_id,
+            period.previous_start_date,
+            end_date,
+            account_id,
+            place_id=place.id,
         )
-    ).one()
+        cur_filter = and_(Expense.date >= start_date, Expense.date <= end_date)
+        prev_filter = and_(
+            Expense.date >= period.previous_start_date,
+            Expense.date <= period.previous_end_date,
+        )
+        place_exp_row = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(Expense.amount).filter(cur_filter), 0.0).label(
+                        "total_spent"
+                    ),
+                    func.count(Expense.id).filter(cur_filter).label("tx_count"),
+                    func.min(Expense.amount).filter(cur_filter).label("min_amount"),
+                    func.max(Expense.amount).filter(cur_filter).label("max_amount"),
+                    func.min(Expense.date).filter(cur_filter).label("first_date"),
+                    func.max(Expense.date).filter(cur_filter).label("last_date"),
+                    func.coalesce(func.sum(Expense.amount).filter(prev_filter), 0.0).label(
+                        "prev_spent"
+                    ),
+                ).where(and_(*combined_place_conds))
+            )
+        ).one()
+        previous_spent = round(float(place_exp_row.prev_spent or 0.0), 2)
+    else:
+        place_exp_row = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(Expense.amount), 0.0).label("total_spent"),
+                    func.count(Expense.id).label("tx_count"),
+                    func.min(Expense.amount).label("min_amount"),
+                    func.max(Expense.amount).label("max_amount"),
+                    func.min(Expense.date).label("first_date"),
+                    func.max(Expense.date).label("last_date"),
+                ).where(and_(*place_expense_conds))
+            )
+        ).one()
 
     spent = round(float(place_exp_row.total_spent or 0.0), 2)
     tx_count = int(place_exp_row.tx_count or 0)
@@ -632,114 +705,163 @@ async def get_place_detail_analytics(
     inc_amount = round(float(place_inc_row.total_income or 0.0), 2)
     inc_count = int(place_inc_row.tx_count or 0)
 
-    previous_spent: float | None = None
-    if period.previous_start_date and period.previous_end_date:
-        prev_conds = _expense_filters(
-            owner_id,
-            period.previous_start_date,
-            period.previous_end_date,
-            account_id,
-            place_id=place.id,
-        )
-        prev_scalar = await db.scalar(
-            select(func.coalesce(func.sum(Expense.amount), 0.0)).where(
-                and_(*prev_conds)
-            )
-        )
-        previous_spent = round(float(prev_scalar or 0.0), 2)
-
-    # 3. Category breakdown
-    cat_rows = await db.execute(
-        select(
-            Expense.category_id,
-            Category.name.label("cat_name"),
-            Category.color.label("cat_color"),
-            Category.icon.label("cat_icon"),
-            func.coalesce(func.sum(Expense.amount), 0.0).label("cat_spent"),
-            func.count(Expense.id).label("cat_count"),
-        )
-        .outerjoin(Category, Expense.category_id == Category.id)
-        .where(and_(*place_expense_conds))
-        .group_by(
-            Expense.category_id,
-            Category.name,
-            Category.color,
-            Category.icon,
-        )
-        .order_by(desc("cat_spent"), desc("cat_count"))
-    )
-    categories = [
-        PlaceCategoryBreakdown(
-            id=row.category_id,
-            name=row.cat_name or UNCATEGORIZED_LABEL,
-            color=row.cat_color,
-            icon=row.cat_icon,
-            total_spent=round(float(row.cat_spent or 0.0), 2),
-            transaction_count=int(row.cat_count or 0),
-            share_pct=_pct(float(row.cat_spent or 0.0), spent),
-        )
-        for row in cat_rows.all()
-    ]
-
-    # 4. Account breakdown
-    acc_rows = await db.execute(
-        select(
-            Expense.account_id,
-            Account.name.label("acc_name"),
-            Account.color.label("acc_color"),
-            func.coalesce(func.sum(Expense.amount), 0.0).label("acc_spent"),
-            func.count(Expense.id).label("acc_count"),
-        )
-        .outerjoin(Account, Expense.account_id == Account.id)
-        .where(and_(*place_expense_conds))
-        .group_by(Expense.account_id, Account.name, Account.color)
-        .order_by(desc("acc_spent"), desc("acc_count"))
-    )
-    accounts = [
-        PlaceAccountBreakdown(
-            id=row.account_id,
-            name=row.acc_name or UNASSIGNED_ACCOUNT_LABEL,
-            color=row.acc_color,
-            total_spent=round(float(row.acc_spent or 0.0), 2),
-            transaction_count=int(row.acc_count or 0),
-            share_pct=_pct(float(row.acc_spent or 0.0), spent),
-        )
-        for row in acc_rows.all()
-    ]
-
-    # 5. Timeline
-    bucket_expr = (
-        Expense.date
-        if period.granularity == "day"
-        else func.date_trunc(literal_column("'month'"), Expense.date)
-    )
-    timeline_rows = await db.execute(
-        select(
-            bucket_expr.label("bucket"),
-            func.coalesce(func.sum(Expense.amount), 0.0).label("spent"),
-            func.count(Expense.id).label("tx_count"),
-        )
-        .where(and_(*place_expense_conds))
-        .group_by(bucket_expr)
-        .order_by(bucket_expr)
-    )
+    # 3-6. Expense breakdowns, timeline, day-of-week & recent expenses (skip 5 queries when tx_count == 0)
+    categories: list[PlaceCategoryBreakdown] = []
+    accounts: list[PlaceAccountBreakdown] = []
     timeline_map: dict[date, tuple[float, int]] = {}
-    for row in timeline_rows.all():
-        if row.bucket is None:
-            continue
-        b_date = _to_date(row.bucket)
-        if period.granularity == "month":
-            b_date = _month_start(b_date)
-        prev_amt, prev_cnt = timeline_map.get(b_date, (0.0, 0))
-        timeline_map[b_date] = (
-            prev_amt + float(row.spent or 0.0),
-            prev_cnt + int(row.tx_count or 0),
+    dow_map: dict[int, tuple[float, int]] = {}
+    recent_expenses_list: list[PlaceTransactionItem] = []
+
+    if tx_count > 0:
+        cat_rows = await db.execute(
+            select(
+                Expense.category_id,
+                Category.name.label("cat_name"),
+                Category.color.label("cat_color"),
+                Category.icon.label("cat_icon"),
+                func.coalesce(func.sum(Expense.amount), 0.0).label("cat_spent"),
+                func.count(Expense.id).label("cat_count"),
+            )
+            .outerjoin(Category, Expense.category_id == Category.id)
+            .where(and_(*place_expense_conds))
+            .group_by(
+                Expense.category_id,
+                Category.name,
+                Category.color,
+                Category.icon,
+            )
+            .order_by(desc("cat_spent"), desc("cat_count"))
         )
+        categories = [
+            PlaceCategoryBreakdown(
+                id=row.category_id,
+                name=row.cat_name or UNCATEGORIZED_LABEL,
+                color=row.cat_color,
+                icon=row.cat_icon,
+                total_spent=round(float(row.cat_spent or 0.0), 2),
+                transaction_count=int(row.cat_count or 0),
+                share_pct=_pct(float(row.cat_spent or 0.0), spent),
+            )
+            for row in cat_rows.all()
+        ]
+
+        acc_rows = await db.execute(
+            select(
+                Expense.account_id,
+                Account.name.label("acc_name"),
+                Account.color.label("acc_color"),
+                func.coalesce(func.sum(Expense.amount), 0.0).label("acc_spent"),
+                func.count(Expense.id).label("acc_count"),
+            )
+            .outerjoin(Account, Expense.account_id == Account.id)
+            .where(and_(*place_expense_conds))
+            .group_by(Expense.account_id, Account.name, Account.color)
+            .order_by(desc("acc_spent"), desc("acc_count"))
+        )
+        accounts = [
+            PlaceAccountBreakdown(
+                id=row.account_id,
+                name=row.acc_name or UNASSIGNED_ACCOUNT_LABEL,
+                color=row.acc_color,
+                total_spent=round(float(row.acc_spent or 0.0), 2),
+                transaction_count=int(row.acc_count or 0),
+                share_pct=_pct(float(row.acc_spent or 0.0), spent),
+            )
+            for row in acc_rows.all()
+        ]
+
+        bucket_expr = (
+            Expense.date
+            if period.granularity == "day"
+            else func.date_trunc(literal_column("'month'"), Expense.date)
+        )
+        timeline_rows = await db.execute(
+            select(
+                bucket_expr.label("bucket"),
+                func.coalesce(func.sum(Expense.amount), 0.0).label("spent"),
+                func.count(Expense.id).label("tx_count"),
+            )
+            .where(and_(*place_expense_conds))
+            .group_by(bucket_expr)
+            .order_by(bucket_expr)
+        )
+        for row in timeline_rows.all():
+            if row.bucket is None:
+                continue
+            b_date = _to_date(row.bucket)
+            if period.granularity == "month":
+                b_date = _month_start(b_date)
+            prev_amt, prev_cnt = timeline_map.get(b_date, (0.0, 0))
+            timeline_map[b_date] = (
+                prev_amt + float(row.spent or 0.0),
+                prev_cnt + int(row.tx_count or 0),
+            )
+
+        dow_rows = await db.execute(
+            select(
+                extract("isodow", Expense.date).label("isodow"),
+                func.coalesce(func.sum(Expense.amount), 0.0).label("spent"),
+                func.count(Expense.id).label("tx_count"),
+            )
+            .where(and_(*place_expense_conds))
+            .group_by("isodow")
+        )
+        dow_map = {
+            int(row.isodow) - 1: (
+                round(float(row.spent or 0.0), 2),
+                int(row.tx_count or 0),
+            )
+            for row in dow_rows.all()
+            if row.isodow is not None
+        }
+
+        recent_expenses_rows = await db.execute(
+            select(
+                Expense.id,
+                Expense.amount,
+                Expense.date,
+                Expense.description,
+                Expense.category_id,
+                Category.name.label("category_name"),
+                Category.color.label("category_color"),
+                Category.icon.label("category_icon"),
+                Expense.subcategory_id,
+                Subcategory.name.label("subcategory_name"),
+                Expense.account_id,
+                Account.name.label("account_name"),
+                Account.color.label("account_color"),
+            )
+            .outerjoin(Category, Expense.category_id == Category.id)
+            .outerjoin(Subcategory, Expense.subcategory_id == Subcategory.id)
+            .outerjoin(Account, Expense.account_id == Account.id)
+            .where(and_(*place_expense_conds))
+            .order_by(Expense.date.desc(), Expense.id.desc())
+            .limit(RECENT_TRANSACTIONS_LIMIT)
+        )
+        recent_expenses_list = [
+            PlaceTransactionItem(
+                id=row.id,
+                type="expense",
+                amount=round(float(row.amount), 2),
+                date=row.date,
+                description=row.description,
+                category_id=row.category_id,
+                category_name=row.category_name,
+                category_color=row.category_color,
+                category_icon=row.category_icon,
+                subcategory_id=row.subcategory_id,
+                subcategory_name=row.subcategory_name,
+                account_id=row.account_id,
+                account_name=row.account_name,
+                account_color=row.account_color,
+            )
+            for row in recent_expenses_rows.all()
+        ]
 
     if period.start_date and period.end_date:
         filled_buckets = _iter_buckets(
             period.granularity, period.start_date, period.end_date
-        )
+        ) or sorted(timeline_map.keys())
     elif timeline_map:
         sorted_keys = sorted(timeline_map.keys())
         filled_buckets = (
@@ -758,24 +880,6 @@ async def get_place_detail_analytics(
         for b_date in filled_buckets
     ]
 
-    # 6. Day of week distribution (0 = Monday ... 6 = Sunday via PostgreSQL ISODOW 1..7)
-    dow_rows = await db.execute(
-        select(
-            extract("isodow", Expense.date).label("isodow"),
-            func.coalesce(func.sum(Expense.amount), 0.0).label("spent"),
-            func.count(Expense.id).label("tx_count"),
-        )
-        .where(and_(*place_expense_conds))
-        .group_by("isodow")
-    )
-    dow_map: dict[int, tuple[float, int]] = {
-        int(row.isodow) - 1: (
-            round(float(row.spent or 0.0), 2),
-            int(row.tx_count or 0),
-        )
-        for row in dow_rows.all()
-        if row.isodow is not None
-    }
     day_of_week = [
         PlaceDayOfWeekPoint(
             weekday=day_idx,
@@ -785,92 +889,53 @@ async def get_place_detail_analytics(
         for day_idx in range(7)
     ]
 
-    # 7. Recent transactions (expenses + incomes merged, newest first)
-    recent_expenses_rows = await db.execute(
-        select(
-            Expense.id,
-            Expense.amount,
-            Expense.date,
-            Expense.description,
-            Expense.category_id,
-            Category.name.label("category_name"),
-            Category.color.label("category_color"),
-            Category.icon.label("category_icon"),
-            Expense.subcategory_id,
-            Subcategory.name.label("subcategory_name"),
-            Expense.account_id,
-            Account.name.label("account_name"),
-            Account.color.label("account_color"),
+    # 7. Recent incomes (skip query when inc_count == 0)
+    recent_incomes_list: list[PlaceTransactionItem] = []
+    if inc_count > 0:
+        recent_incomes_rows = await db.execute(
+            select(
+                Income.id,
+                Income.amount,
+                Income.date,
+                Income.description,
+                Category.id.label("category_id"),
+                Category.name.label("category_name"),
+                Category.color.label("category_color"),
+                Category.icon.label("category_icon"),
+                Income.subcategory_id,
+                Subcategory.name.label("subcategory_name"),
+                Income.account_id,
+                Account.name.label("account_name"),
+                Account.color.label("account_color"),
+            )
+            .outerjoin(Subcategory, Income.subcategory_id == Subcategory.id)
+            .outerjoin(Category, Subcategory.category_id == Category.id)
+            .outerjoin(Account, Income.account_id == Account.id)
+            .where(and_(*place_income_conds))
+            .order_by(Income.date.desc(), Income.id.desc())
+            .limit(RECENT_TRANSACTIONS_LIMIT)
         )
-        .outerjoin(Category, Expense.category_id == Category.id)
-        .outerjoin(Subcategory, Expense.subcategory_id == Subcategory.id)
-        .outerjoin(Account, Expense.account_id == Account.id)
-        .where(and_(*place_expense_conds))
-        .order_by(Expense.date.desc(), Expense.id.desc())
-        .limit(RECENT_TRANSACTIONS_LIMIT)
-    )
+        recent_incomes_list = [
+            PlaceTransactionItem(
+                id=row.id,
+                type="income",
+                amount=round(float(row.amount), 2),
+                date=row.date,
+                description=row.description,
+                category_id=row.category_id,
+                category_name=row.category_name,
+                category_color=row.category_color,
+                category_icon=row.category_icon,
+                subcategory_id=row.subcategory_id,
+                subcategory_name=row.subcategory_name,
+                account_id=row.account_id,
+                account_name=row.account_name,
+                account_color=row.account_color,
+            )
+            for row in recent_incomes_rows.all()
+        ]
 
-    recent_incomes_rows = await db.execute(
-        select(
-            Income.id,
-            Income.amount,
-            Income.date,
-            Income.description,
-            Category.id.label("category_id"),
-            Category.name.label("category_name"),
-            Category.color.label("category_color"),
-            Category.icon.label("category_icon"),
-            Income.subcategory_id,
-            Subcategory.name.label("subcategory_name"),
-            Income.account_id,
-            Account.name.label("account_name"),
-            Account.color.label("account_color"),
-        )
-        .outerjoin(Subcategory, Income.subcategory_id == Subcategory.id)
-        .outerjoin(Category, Subcategory.category_id == Category.id)
-        .outerjoin(Account, Income.account_id == Account.id)
-        .where(and_(*place_income_conds))
-        .order_by(Income.date.desc(), Income.id.desc())
-        .limit(RECENT_TRANSACTIONS_LIMIT)
-    )
-
-    recent_transactions: list[PlaceTransactionItem] = [
-        PlaceTransactionItem(
-            id=row.id,
-            type="expense",
-            amount=round(float(row.amount), 2),
-            date=row.date,
-            description=row.description,
-            category_id=row.category_id,
-            category_name=row.category_name,
-            category_color=row.category_color,
-            category_icon=row.category_icon,
-            subcategory_id=row.subcategory_id,
-            subcategory_name=row.subcategory_name,
-            account_id=row.account_id,
-            account_name=row.account_name,
-            account_color=row.account_color,
-        )
-        for row in recent_expenses_rows.all()
-    ] + [
-        PlaceTransactionItem(
-            id=row.id,
-            type="income",
-            amount=round(float(row.amount), 2),
-            date=row.date,
-            description=row.description,
-            category_id=row.category_id,
-            category_name=row.category_name,
-            category_color=row.category_color,
-            category_icon=row.category_icon,
-            subcategory_id=row.subcategory_id,
-            subcategory_name=row.subcategory_name,
-            account_id=row.account_id,
-            account_name=row.account_name,
-            account_color=row.account_color,
-        )
-        for row in recent_incomes_rows.all()
-    ]
+    recent_transactions = recent_expenses_list + recent_incomes_list
     recent_transactions.sort(key=lambda tx: (tx.date, tx.id), reverse=True)
     recent_transactions = recent_transactions[:RECENT_TRANSACTIONS_LIMIT]
 
@@ -900,7 +965,7 @@ async def get_place_detail_analytics(
         top_category=categories[0] if categories else None,
     )
 
-    return PlaceDetailAnalyticsResponse(
+    response = PlaceDetailAnalyticsResponse(
         period=period.to_schema(),
         place=place_item,
         timeline=timeline,
@@ -909,6 +974,14 @@ async def get_place_detail_analytics(
         day_of_week=day_of_week,
         recent_transactions=recent_transactions,
     )
+    await store_cached(
+        PLACES_CACHE_PREFIX,
+        owner_id,
+        "detail",
+        cache_key,
+        response.model_dump(mode="json"),
+    )
+    return response
 
 
 async def get_unassigned_expenses_analytics(
@@ -925,134 +998,145 @@ async def get_unassigned_expenses_analytics(
     await _require_account(db, user, account_id)
 
     owner_id = user.id
+    cache_key = (
+        f"{start_date or 'all'}:{end_date or 'all'}:acc:{account_id or 'all'}:lim:{limit}"
+    )
+    cached = await get_cached(PLACES_CACHE_PREFIX, owner_id, "unassigned", cache_key)
+    if cached:
+        return UnassignedExpensesAnalyticsResponse.model_validate(cached)
+
     all_expense_conds = _expense_filters(owner_id, start_date, end_date, account_id)
     unassigned_conds = [*all_expense_conds, Expense.place_id.is_(None)]
+    unassigned_filter = Expense.place_id.is_(None)
 
-    total_all_scalar = await db.scalar(
-        select(func.coalesce(func.sum(Expense.amount), 0.0)).where(
-            and_(*all_expense_conds)
-        )
-    )
-    total_all_spent = round(float(total_all_scalar or 0.0), 2)
-
+    # Single scan for both total spend and unassigned summary aggregates
     agg_row = (
         await db.execute(
             select(
-                func.coalesce(func.sum(Expense.amount), 0.0).label("total_spent"),
-                func.count(Expense.id).label("tx_count"),
-                func.min(Expense.amount).label("min_amount"),
-                func.max(Expense.amount).label("max_amount"),
-                func.min(Expense.date).label("first_date"),
-                func.max(Expense.date).label("last_date"),
-            ).where(and_(*unassigned_conds))
+                func.coalesce(func.sum(Expense.amount), 0.0).label("total_all_spent"),
+                func.coalesce(
+                    func.sum(Expense.amount).filter(unassigned_filter), 0.0
+                ).label("total_spent"),
+                func.count(Expense.id).filter(unassigned_filter).label("tx_count"),
+                func.min(Expense.amount).filter(unassigned_filter).label("min_amount"),
+                func.max(Expense.amount).filter(unassigned_filter).label("max_amount"),
+                func.min(Expense.date).filter(unassigned_filter).label("first_date"),
+                func.max(Expense.date).filter(unassigned_filter).label("last_date"),
+            ).where(and_(*all_expense_conds))
         )
     ).one()
 
+    total_all_spent = round(float(agg_row.total_all_spent or 0.0), 2)
     spent = round(float(agg_row.total_spent or 0.0), 2)
     tx_count = int(agg_row.tx_count or 0)
     avg_ticket = round(spent / tx_count, 2) if tx_count > 0 else 0.0
 
-    cat_rows = await db.execute(
-        select(
-            Expense.category_id,
-            Category.name.label("cat_name"),
-            Category.color.label("cat_color"),
-            Category.icon.label("cat_icon"),
-            func.coalesce(func.sum(Expense.amount), 0.0).label("cat_spent"),
-            func.count(Expense.id).label("cat_count"),
-        )
-        .outerjoin(Category, Expense.category_id == Category.id)
-        .where(and_(*unassigned_conds))
-        .group_by(
-            Expense.category_id,
-            Category.name,
-            Category.color,
-            Category.icon,
-        )
-        .order_by(desc("cat_spent"), desc("cat_count"))
-    )
-    categories = [
-        PlaceCategoryBreakdown(
-            id=row.category_id,
-            name=row.cat_name or UNCATEGORIZED_LABEL,
-            color=row.cat_color,
-            icon=row.cat_icon,
-            total_spent=round(float(row.cat_spent or 0.0), 2),
-            transaction_count=int(row.cat_count or 0),
-            share_pct=_pct(float(row.cat_spent or 0.0), spent),
-        )
-        for row in cat_rows.all()
-    ]
+    categories: list[PlaceCategoryBreakdown] = []
+    accounts: list[PlaceAccountBreakdown] = []
+    transactions: list[PlaceTransactionItem] = []
 
-    acc_rows = await db.execute(
-        select(
-            Expense.account_id,
-            Account.name.label("acc_name"),
-            Account.color.label("acc_color"),
-            func.coalesce(func.sum(Expense.amount), 0.0).label("acc_spent"),
-            func.count(Expense.id).label("acc_count"),
+    if tx_count > 0:
+        cat_rows = await db.execute(
+            select(
+                Expense.category_id,
+                Category.name.label("cat_name"),
+                Category.color.label("cat_color"),
+                Category.icon.label("cat_icon"),
+                func.coalesce(func.sum(Expense.amount), 0.0).label("cat_spent"),
+                func.count(Expense.id).label("cat_count"),
+            )
+            .outerjoin(Category, Expense.category_id == Category.id)
+            .where(and_(*unassigned_conds))
+            .group_by(
+                Expense.category_id,
+                Category.name,
+                Category.color,
+                Category.icon,
+            )
+            .order_by(desc("cat_spent"), desc("cat_count"))
         )
-        .outerjoin(Account, Expense.account_id == Account.id)
-        .where(and_(*unassigned_conds))
-        .group_by(Expense.account_id, Account.name, Account.color)
-        .order_by(desc("acc_spent"), desc("acc_count"))
-    )
-    accounts = [
-        PlaceAccountBreakdown(
-            id=row.account_id,
-            name=row.acc_name or UNASSIGNED_ACCOUNT_LABEL,
-            color=row.acc_color,
-            total_spent=round(float(row.acc_spent or 0.0), 2),
-            transaction_count=int(row.acc_count or 0),
-            share_pct=_pct(float(row.acc_spent or 0.0), spent),
-        )
-        for row in acc_rows.all()
-    ]
+        categories = [
+            PlaceCategoryBreakdown(
+                id=row.category_id,
+                name=row.cat_name or UNCATEGORIZED_LABEL,
+                color=row.cat_color,
+                icon=row.cat_icon,
+                total_spent=round(float(row.cat_spent or 0.0), 2),
+                transaction_count=int(row.cat_count or 0),
+                share_pct=_pct(float(row.cat_spent or 0.0), spent),
+            )
+            for row in cat_rows.all()
+        ]
 
-    expense_rows = await db.execute(
-        select(
-            Expense.id,
-            Expense.amount,
-            Expense.date,
-            Expense.description,
-            Expense.category_id,
-            Category.name.label("category_name"),
-            Category.color.label("category_color"),
-            Category.icon.label("category_icon"),
-            Expense.subcategory_id,
-            Subcategory.name.label("subcategory_name"),
-            Expense.account_id,
-            Account.name.label("account_name"),
-            Account.color.label("account_color"),
+        acc_rows = await db.execute(
+            select(
+                Expense.account_id,
+                Account.name.label("acc_name"),
+                Account.color.label("acc_color"),
+                func.coalesce(func.sum(Expense.amount), 0.0).label("acc_spent"),
+                func.count(Expense.id).label("acc_count"),
+            )
+            .outerjoin(Account, Expense.account_id == Account.id)
+            .where(and_(*unassigned_conds))
+            .group_by(Expense.account_id, Account.name, Account.color)
+            .order_by(desc("acc_spent"), desc("acc_count"))
         )
-        .outerjoin(Category, Expense.category_id == Category.id)
-        .outerjoin(Subcategory, Expense.subcategory_id == Subcategory.id)
-        .outerjoin(Account, Expense.account_id == Account.id)
-        .where(and_(*unassigned_conds))
-        .order_by(Expense.date.desc(), Expense.id.desc())
-        .limit(limit)
-    )
-    transactions = [
-        PlaceTransactionItem(
-            id=row.id,
-            type="expense",
-            amount=round(float(row.amount), 2),
-            date=row.date,
-            description=row.description,
-            category_id=row.category_id,
-            category_name=row.category_name,
-            category_color=row.category_color,
-            category_icon=row.category_icon,
-            subcategory_id=row.subcategory_id,
-            subcategory_name=row.subcategory_name,
-            account_id=row.account_id,
-            account_name=row.account_name,
-            account_color=row.account_color,
-        )
-        for row in expense_rows.all()
-    ]
+        accounts = [
+            PlaceAccountBreakdown(
+                id=row.account_id,
+                name=row.acc_name or UNASSIGNED_ACCOUNT_LABEL,
+                color=row.acc_color,
+                total_spent=round(float(row.acc_spent or 0.0), 2),
+                transaction_count=int(row.acc_count or 0),
+                share_pct=_pct(float(row.acc_spent or 0.0), spent),
+            )
+            for row in acc_rows.all()
+        ]
 
-    return UnassignedExpensesAnalyticsResponse(
+        expense_rows = await db.execute(
+            select(
+                Expense.id,
+                Expense.amount,
+                Expense.date,
+                Expense.description,
+                Expense.category_id,
+                Category.name.label("category_name"),
+                Category.color.label("category_color"),
+                Category.icon.label("category_icon"),
+                Expense.subcategory_id,
+                Subcategory.name.label("subcategory_name"),
+                Expense.account_id,
+                Account.name.label("account_name"),
+                Account.color.label("account_color"),
+            )
+            .outerjoin(Category, Expense.category_id == Category.id)
+            .outerjoin(Subcategory, Expense.subcategory_id == Subcategory.id)
+            .outerjoin(Account, Expense.account_id == Account.id)
+            .where(and_(*unassigned_conds))
+            .order_by(Expense.date.desc(), Expense.id.desc())
+            .limit(limit)
+        )
+        transactions = [
+            PlaceTransactionItem(
+                id=row.id,
+                type="expense",
+                amount=round(float(row.amount), 2),
+                date=row.date,
+                description=row.description,
+                category_id=row.category_id,
+                category_name=row.category_name,
+                category_color=row.category_color,
+                category_icon=row.category_icon,
+                subcategory_id=row.subcategory_id,
+                subcategory_name=row.subcategory_name,
+                account_id=row.account_id,
+                account_name=row.account_name,
+                account_color=row.account_color,
+            )
+            for row in expense_rows.all()
+        ]
+
+    response = UnassignedExpensesAnalyticsResponse(
         period=period.to_schema(),
         total_spent=spent,
         transaction_count=tx_count,
@@ -1070,3 +1154,11 @@ async def get_unassigned_expenses_analytics(
         accounts=accounts,
         transactions=transactions,
     )
+    await store_cached(
+        PLACES_CACHE_PREFIX,
+        owner_id,
+        "unassigned",
+        cache_key,
+        response.model_dump(mode="json"),
+    )
+    return response
