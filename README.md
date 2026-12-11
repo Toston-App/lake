@@ -24,7 +24,7 @@
 - 🏷️ Customizable categories and subcategories
 - 📥 Import capabilities
 - 📤 Export capabilities
-- 🤖 AI-powered insights // soon
+- 🤖 AI-powered insights
 
 ## 🚀 Getting Started
 
