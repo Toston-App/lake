@@ -20,6 +20,7 @@ from app.services.portfolio_snapshot import (
     snapshot_all_owners,
 )
 from app.services.price_fetcher import PriceFetcher
+from app.utilities.worker_telemetry import track_worker_job, worker_axiom_lifecycle
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("portfolio_snapshot_worker")
@@ -117,32 +118,36 @@ async def tick() -> None:
         logger.debug("Investments disabled; skipping portfolio snapshots")
         return
 
-    await refresh_held_prices()
-    await sync_price_history()
+    async with track_worker_job("portfolio_snapshot_worker", "snapshot_portfolios") as job_event:
+        await refresh_held_prices()
+        await sync_price_history()
 
-    try:
-        rate = await CurrencyConverter.get_usd_to_mxn_rate()
-    except CurrencyRateUnavailable:
-        # A guessed rate would corrupt history; try again next interval.
-        logger.warning("USD/MXN rate unavailable; skipping portfolio snapshots")
-        return
+        try:
+            rate = await CurrencyConverter.get_usd_to_mxn_rate()
+        except CurrencyRateUnavailable:
+            # A guessed rate would corrupt history; try again next interval.
+            job_event.set_outcome("skipped", reason="usd_mxn_rate_unavailable")
+            logger.warning("USD/MXN rate unavailable; skipping portfolio snapshots")
+            return
 
-    async with async_session() as db:
-        count = await snapshot_all_owners(
-            db, snapshot_date=portfolio_today(), usd_mxn_rate=rate
-        )
-        await db.commit()
-    logger.info("Snapshotted %d portfolios", count)
+        async with async_session() as db:
+            count = await snapshot_all_owners(
+                db, snapshot_date=portfolio_today(), usd_mxn_rate=rate
+            )
+            await db.commit()
+        job_event.set_counts(processed=count, succeeded=count)
+        logger.info("Snapshotted %d portfolios", count)
 
 
 async def run_forever() -> None:
     logger.info("Portfolio snapshot worker started")
-    while True:
-        try:
-            await tick()
-        except Exception:
-            logger.exception("Portfolio snapshot worker loop error")
-        await asyncio.sleep(settings.PORTFOLIO_SNAPSHOT_INTERVAL_SECONDS)
+    async with worker_axiom_lifecycle():
+        while True:
+            try:
+                await tick()
+            except Exception:
+                logger.exception("Portfolio snapshot worker loop error")
+            await asyncio.sleep(settings.PORTFOLIO_SNAPSHOT_INTERVAL_SECONDS)
 
 
 def main() -> None:

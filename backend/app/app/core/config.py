@@ -244,8 +244,10 @@ class Settings(BaseSettings):
 
     # Axiom Logging Settings
     AXIOM_DATASET: str = "cleverbill"
+    AXIOM_WHATSAPP_DATASET: str | None = None
+    AXIOM_WORKERS_DATASET: str | None = None
     AXIOM_API_TOKEN: str | None = None
-    AXIOM_ENABLED: bool = False
+    AXIOM_ENABLED: bool | None = None
     AXIOM_SAMPLE_RATE: float = 0.05  # Sample 5% of successful requests
     AXIOM_SLOW_REQUEST_THRESHOLD_MS: int = 2000  # Consider requests >2s as slow
 
@@ -382,8 +384,13 @@ class Settings(BaseSettings):
         )
 
     @field_validator("AXIOM_ENABLED", mode="before")
-    def get_axiom_enabled(cls, v: bool, info: dict[str, Any]) -> bool:
-        return bool(info.data.get("AXIOM_API_TOKEN"))
+    def get_axiom_enabled(cls, v: Any, info: dict[str, Any]) -> bool:
+        has_token = bool(info.data.get("AXIOM_API_TOKEN"))
+        if v is None or v == "":
+            return has_token
+        if isinstance(v, str):
+            v = v.strip().lower() not in {"0", "false", "no", "off"}
+        return bool(v) and has_token
 
     class Config:
         case_sensitive = True
