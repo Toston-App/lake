@@ -7,12 +7,14 @@ from contextlib import AsyncExitStack
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi_pagination import add_pagination as PaginationProvider
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -24,7 +26,7 @@ from app.mcp_server.http import mcp_asgi_app, new_session_manager, well_known_ro
 from app.services.errors import ServiceError
 from app.services.provider_errors import ProviderUnavailable
 from app.utilities.axiom import get_axiom_client, initialize_axiom
-from app.utilities.wide_events import WideEventsMiddleware, enrich_event
+from app.utilities.wide_events import WideEventsMiddleware, enrich_error, enrich_event
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -43,8 +45,13 @@ app = FastAPI(
 
 @app.exception_handler(ProviderUnavailable)
 async def provider_unavailable_handler(
-    _request: Request, _exc: ProviderUnavailable
+    request: Request, _exc: ProviderUnavailable
 ) -> JSONResponse:
+    enrich_error(
+        request,
+        error_type="ProviderUnavailable",
+        message="Market data is temporarily unavailable",
+    )
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"detail": "Market data is temporarily unavailable"},
@@ -57,11 +64,33 @@ async def service_error_handler(request: Request, exc: ServiceError) -> JSONResp
     # The same response raise_http's HTTPException gets from FastAPI.
     if exc.event_outcome:
         enrich_event(request, operation={"outcome": exc.event_outcome})
+    detail = exc.detail()
+    if exc.status_code >= 500:
+        enrich_error(
+            request,
+            error_type=type(exc).__name__,
+            code=exc.event_outcome,
+            message=detail if isinstance(detail, str) else str(detail),
+        )
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail()},
+        content={"detail": detail},
         headers=exc.headers() or None,
     )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def tracked_http_exception_handler(
+    request: Request, exc: StarletteHTTPException
+):
+    if exc.status_code >= 500:
+        detail = exc.detail
+        enrich_error(
+            request,
+            error_type=type(exc).__name__,
+            message=detail if isinstance(detail, str) else str(detail),
+        )
+    return await http_exception_handler(request, exc)
 
 
 def _json_safe(value):
@@ -77,13 +106,19 @@ def _json_safe(value):
 
 @app.exception_handler(RequestValidationError)
 async def request_validation_handler(
-    _request: Request, exc: RequestValidationError
+    request: Request, exc: RequestValidationError
 ) -> JSONResponse:
     # Like FastAPI's default, but a body with `Infinity` or `NaN` (which the
     # JSON parser accepts) can't make the 422 itself fail to serialize.
+    errors = exc.errors()
+    enrich_error(
+        request,
+        error_type="RequestValidationError",
+        message=f"{len(errors)} validation error(s)",
+    )
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
+        content={"detail": _json_safe(jsonable_encoder(errors))},
     )
 
 
@@ -126,11 +161,15 @@ async def shutdown_event():
     """Cleanup on shutdown"""
     logger.info("👋 Shutting down application...")
 
-    # Release recurring scans cancelled just before shutdown, so they don't
+    # Release scans cancelled just before shutdown, so they don't
     # show as running until their claim goes stale.
+    from app.services.place_classifier import (
+        wait_for_cleanup as wait_for_place_cleanup,
+    )
     from app.services.recurring_detection import wait_for_cleanup
 
     await wait_for_cleanup()
+    await wait_for_place_cleanup()
 
     stack = getattr(app.state, "mcp_stack", None)
     if stack is not None:
@@ -142,20 +181,6 @@ async def shutdown_event():
         logger.info("📤 Flushing remaining logs to Axiom...")
         await axiom_client.stop()
         logger.info("✅ Axiom client closed")
-
-
-# Add Wide Events Middleware FIRST (so it wraps all other middleware)
-app.add_middleware(
-    WideEventsMiddleware,
-    service_name=settings.PROJECT_NAME,
-    service_version="0.9.0",
-    deployment_id=settings.DEPLOYMENT_ID
-    or os.getenv("RAILWAY_DEPLOYMENT_ID"),  # Auto-detect Railway
-    region=settings.REGION or os.getenv("RAILWAY_REGION"),
-    environment=settings.ENVIRONMENT,
-    sample_rate=settings.AXIOM_SAMPLE_RATE,
-    slow_request_threshold_ms=settings.AXIOM_SLOW_REQUEST_THRESHOLD_MS,
-)
 
 
 _BASE_CSP_DIRECTIVES = (
@@ -248,6 +273,20 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+
+# Register WideEventsMiddleware LAST so it is OUTERMOST in Starlette's LIFO stack
+# and wraps CORSMiddleware and CSPHeaderMiddleware.
+app.add_middleware(
+    WideEventsMiddleware,
+    service_name=settings.PROJECT_NAME,
+    service_version="0.9.0",
+    deployment_id=settings.DEPLOYMENT_ID
+    or os.getenv("RAILWAY_DEPLOYMENT_ID"),  # Auto-detect Railway
+    region=settings.REGION or os.getenv("RAILWAY_REGION"),
+    environment=settings.ENVIRONMENT,
+    sample_rate=settings.AXIOM_SAMPLE_RATE,
+    slow_request_threshold_ms=settings.AXIOM_SLOW_REQUEST_THRESHOLD_MS,
 )
 
 

@@ -13,6 +13,7 @@ from app.db.session import async_session
 from app.models.data_export import DataExportStatus
 from app.services import r2
 from app.services.user_export import GENERIC_FAIL, process_export_job
+from app.utilities.worker_telemetry import track_worker_job, worker_axiom_lifecycle
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("export_worker")
@@ -49,28 +50,31 @@ async def tick() -> bool:
             return False
         job_id = job.id
 
-    try:
-        async with async_session() as db:
-            await process_export_job(db, job_id)
-    except Exception:
-        logger.exception("Unhandled error in export job %s", job_id)
-        async with async_session() as db:
-            job = await crud_export.get(db, job_id)
-            if job is not None and job.status == DataExportStatus.processing:
-                await crud_export.mark_failed(db, job, error=GENERIC_FAIL)
+    async with track_worker_job("export_worker", "process_export", job_id=job_id) as job_event:
+        try:
+            async with async_session() as db:
+                await process_export_job(db, job_id)
+        except Exception as exc:
+            job_event.record_error(exc)
+            logger.exception("Unhandled error in export job %s", job_id)
+            async with async_session() as db:
+                job = await crud_export.get(db, job_id)
+                if job is not None and job.status == DataExportStatus.processing:
+                    await crud_export.mark_failed(db, job, error=GENERIC_FAIL)
     return True
 
 
 async def run_forever() -> None:
     logger.info("Export worker started")
-    while True:
-        try:
-            did_work = await tick()
-            if not did_work:
-                await asyncio.sleep(IDLE_SLEEP_SECONDS)
-        except Exception:
-            logger.exception("Export worker loop error")
-            await asyncio.sleep(ERROR_SLEEP_SECONDS)
+    async with worker_axiom_lifecycle():
+        while True:
+            try:
+                did_work = await tick()
+                if not did_work:
+                    await asyncio.sleep(IDLE_SLEEP_SECONDS)
+            except Exception:
+                logger.exception("Export worker loop error")
+                await asyncio.sleep(ERROR_SLEEP_SECONDS)
 
 
 def main() -> None:
