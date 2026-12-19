@@ -3,6 +3,7 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, EmailStr
 
+from app.schemas.place import PlaceClassificationAccess
 from app.schemas.recurring_transaction import RecurringDetectionAccess
 
 
@@ -61,6 +62,8 @@ class UserGetMe(BaseModel):
     subscription_tier: Optional[str] = None
     # Recurring-detection scans left: 1/0 for free users, null when unlimited.
     recurring_detection: Optional[RecurringDetectionAccess] = None
+    # Bulk place-classification access (1 scan every 60 days on free, unlimited on paid).
+    place_classification: Optional[PlaceClassificationAccess] = None
 
 
 # Additional properties stored in DB

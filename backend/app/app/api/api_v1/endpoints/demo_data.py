@@ -351,6 +351,12 @@ async def delete_user_financial_data(
     place_delete_result = await db.execute(delete_places_stmt)
     deleted_places_count = place_delete_result.rowcount
 
+    await db.execute(
+        delete(models.PlaceClassificationUsage).where(
+            models.PlaceClassificationUsage.owner_id == user_id
+        )
+    )
+
     # Update user balances
     user_to_clear.balance_total = 0.0
     user_to_clear.balance_income = 0.0
@@ -382,6 +388,9 @@ async def delete_user_financial_data(
     }
 
     await db.commit()
+    from app.utilities.redis import invalidate_user_cache
+
+    await invalidate_user_cache(user_id)
 
     enrich_event(
         request,

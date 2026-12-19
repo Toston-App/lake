@@ -33,12 +33,14 @@ _RESOURCE_BY_OPERATION = {
     "list_holdings": "holdings",
     "create_holding": "holdings",
     "get_holding": "holdings",
+    "get_holding_history": "holdings",
     "update_holding": "holdings",
     "delete_holding": "holdings",
     "list_transactions": "transactions",
     "create_transaction": "transactions",
     "create_transaction_with_asset": "transactions",
     "get_transaction": "transactions",
+    "update_transaction": "transactions",
     "delete_transaction": "transactions",
     "get_portfolio_summary": "portfolio",
     "get_allocation_by_class": "portfolio",
@@ -48,6 +50,7 @@ _RESOURCE_BY_OPERATION = {
     "get_allocation_by_country": "portfolio",
     "get_allocation_by_account": "portfolio",
     "get_top_holdings": "portfolio",
+    "get_portfolio_performance": "portfolio",
 }
 
 _CONTEXT_FIELDS = {
@@ -70,6 +73,7 @@ _RESULT_FIELDS = {
     "updated_count",
     "failed_count",
     "holdings_count",
+    "estimated_count",
     "assets_count",
     "groups_count",
     "asset_created",

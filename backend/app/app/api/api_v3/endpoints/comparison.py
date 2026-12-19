@@ -160,7 +160,7 @@ async def get_comparison(
 
     enrich_event(
         request,
-        performance={
+        operation={
             "processing_duration_ms": t_processing.ms,
         },
     )

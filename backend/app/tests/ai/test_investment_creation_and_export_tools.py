@@ -1,6 +1,7 @@
 """New holdings and assets, asset search and data export, through the shared tools."""
 
 # ruff: noqa: ARG001
+import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ from app.core.config import settings
 from app.models import Asset, Holding, User
 from app.models.asset import AssetType, Currency, Market
 from app.models.data_export import DataExport, DataExportStatus
-from app.services import asset_resolver
+from app.services import asset_resolver, price_history
+from app.services.portfolio_snapshot import portfolio_today
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -78,6 +80,10 @@ async def test_first_purchase_of_a_known_asset_creates_the_holding(
         account.id,
         asset.id,
         Decimal("2"),
+    )
+    await asyncio.sleep(0)
+    price_history.sync_new_asset.assert_awaited_once_with(
+        asset.id, today=portfolio_today()
     )
 
 

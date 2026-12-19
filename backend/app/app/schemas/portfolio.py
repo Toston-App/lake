@@ -1,8 +1,10 @@
+import datetime as dt
 from datetime import datetime
+from enum import Enum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.models.asset import AssetClass, AssetType
+from app.models.asset import AssetClass, AssetType, Currency
 
 
 # Portfolio Summary
@@ -114,24 +116,86 @@ class AllocationByAccount(BaseModel):
 
 
 # Performance over time
-class PerformanceDataPoint(BaseModel):
-    """Single data point in performance history."""
+class PerformancePeriod(str, Enum):
+    ONE_WEEK = "1W"
+    ONE_MONTH = "1M"
+    THREE_MONTHS = "3M"
+    SIX_MONTHS = "6M"
+    YEAR_TO_DATE = "YTD"
+    ONE_YEAR = "1Y"
+    ALL = "ALL"
 
-    date: datetime
-    value_usd: float
-    value_mxn: float
+
+class PerformanceDataPoint(BaseModel):
+    """Portfolio valuation on one day, in the response currency."""
+
+    date: dt.date
+    value: float
+    invested: float
     gain_loss: float
     gain_loss_pct: float
+    # Valued from price history before the portfolio's first stored snapshot;
+    # drawn on the chart but not counted in the period's returns.
+    estimated: bool = False
+
+
+class PerformanceDayStat(BaseModel):
+    """Best or worst single-step market move in the period."""
+
+    date: dt.date
+    gain: float
+    return_pct: float
+
+
+class PerformanceContributor(BaseModel):
+    """Asset-level contribution to the period's market gain or loss."""
+
+    symbol: str
+    name: str
+    gain_loss: float
+    return_pct: float
+
+
+class PerformanceAnalytics(BaseModel):
+    """Extended performance metrics for the advanced breakdown view."""
+
+    annualized_return: float | None = None
+    volatility_pct: float | None = None
+    max_drawdown_pct: float | None = None
+    max_drawdown_peak_date: dt.date | None = None
+    max_drawdown_trough_date: dt.date | None = None
+    period_high: float | None = None
+    period_high_date: dt.date | None = None
+    period_low: float | None = None
+    period_low_date: dt.date | None = None
+    best_day: PerformanceDayStat | None = None
+    worst_day: PerformanceDayStat | None = None
+    positive_days: int = 0
+    negative_days: int = 0
+    flat_days: int = 0
+    real_points_count: int = 0
+    top_gainers: list[PerformanceContributor] = Field(default_factory=list)
+    top_losers: list[PerformanceContributor] = Field(default_factory=list)
 
 
 class PortfolioPerformance(BaseModel):
-    """Portfolio performance over time."""
+    """Value series and time-weighted, contribution-neutral return for a period."""
 
-    period: str  # "1D", "1W", "1M", "3M", "1Y", "ALL"
+    period: PerformancePeriod
+    currency: Currency
+    start_date: dt.date
+    end_date: dt.date
     start_value: float
     end_value: float
+    net_contributions: float
     absolute_return: float
+    # Time-weighted: how the holdings performed, ignoring when money was added.
     percentage_return: float
+    # Modified Dietz: absolute_return over the capital at work; same sign as it.
+    money_weighted_return: float
+    # Active holdings omitted from estimated points (no price history, e.g. crypto/CETES).
+    estimated_excluded_holdings: int = 0
+    analytics: PerformanceAnalytics | None = None
     data_points: list[PerformanceDataPoint]
 
 

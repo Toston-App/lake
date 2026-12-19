@@ -580,6 +580,7 @@ async def search_transactions(
     transaction_type: list[TransactionType] | None = None,
     recurring: bool | None = None,
     params: AbstractParams | None = None,
+    load_relations: bool = True,
 ):
     return await crud_transaction.get_multi_by_owner_with_filters(
         db=db,
@@ -596,4 +597,5 @@ async def search_transactions(
         transaction_type=transaction_type,
         recurring=recurring,
         params=params,
+        load_relations=load_relations,
     )

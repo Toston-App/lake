@@ -20,6 +20,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import crud, models
 from app.ai.export_tools import EXPORT_PREVIEW_BUILDERS
 from app.ai.investment_tools import INVESTMENT_PREVIEW_BUILDERS
+from app.ai.place_tools import (
+    BULK_UPDATE_ENTITY_TYPE as PLACE_BULK_UPDATE_ENTITY_TYPE,
+)
+from app.ai.place_tools import ENTITY_TYPE as PLACE_CLASSIFICATION_ENTITY_TYPE
+from app.ai.place_tools import PLACE_PREVIEW_BUILDERS
 from app.ai.preview_labels import (
     EXPENSE_FIELDS,
     INCOME_FIELDS,
@@ -290,6 +295,7 @@ PREVIEW_BUILDERS: dict[str, PreviewBuilder] = {
     **RECURRING_PREVIEW_BUILDERS,
     **INVESTMENT_PREVIEW_BUILDERS,
     **EXPORT_PREVIEW_BUILDERS,
+    **PLACE_PREVIEW_BUILDERS,
 }
 
 
@@ -301,6 +307,8 @@ _SUMMARIZED_ENTITIES = frozenset(
         CONVERSION_ENTITY_TYPE,
         "investment_transaction",
         "data_export",
+        PLACE_CLASSIFICATION_ENTITY_TYPE,
+        PLACE_BULK_UPDATE_ENTITY_TYPE,
     }
 )
 _HIDDEN_KEYS = frozenset({"made_from", "response_language", "default_account_id"})
@@ -320,8 +328,18 @@ def readable_arguments(preview: dict) -> dict:
         data = {"delete_generated": preview.get("delete_generated")}
     elif operation == "scan":
         data = {
+            "apply_confident": preview.get("apply_confident"),
             "use_ai": preview.get("use_ai"),
             "scans_remaining": preview.get("scans_remaining"),
+        }
+    elif operation == "bulk_update":
+        data = {
+            "count": preview.get("count"),
+            "places": [
+                f"{item.get('name', '?')}: "
+                + ", ".join(f"{k}={v}" for k, v in (item.get("changes") or {}).items())
+                for item in (preview.get("updates") or [])
+            ],
         }
     elif operation == "export":
         data = {"replaces": preview.get("replaces")}

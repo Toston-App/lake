@@ -1,6 +1,7 @@
 import logging
 from collections.abc import AsyncGenerator, Generator
 
+import jwt as pyjwt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyCookie, OAuth2PasswordBearer
 from jose import jwt
@@ -62,12 +63,15 @@ _CREDENTIALS_EXCEPTION = HTTPException(
 
 def _verify_local_token(token: str) -> schemas.LocalTokenPayload:
     """Verify a token we issued ourselves (email/password login)."""
-    payload = jwt.decode(
-        token,
-        settings.LOCAL_JWT_SECRET,
-        algorithms=[security.LOCAL_ALGORITHM],
-        issuer=security.LOCAL_ISSUER,
-    )
+    try:
+        payload = pyjwt.decode(
+            token,
+            settings.LOCAL_JWT_SECRET,
+            algorithms=[security.LOCAL_ALGORITHM],
+            issuer=security.LOCAL_ISSUER,
+        )
+    except pyjwt.PyJWTError as exc:
+        raise jwt.JWTError(str(exc)) from None
     return schemas.LocalTokenPayload(**payload)
 
 
@@ -111,8 +115,10 @@ async def get_current_user(
     # The routing itself is not a security boundary -- each branch fully
     # re-verifies the token with the appropriate key/algorithm.
     try:
-        unverified = jwt.get_unverified_claims(token)
-    except jwt.JWTError:
+        unverified = pyjwt.decode(
+            token, options={"verify_signature": False, "verify_exp": False}
+        )
+    except pyjwt.PyJWTError:
         raise _CREDENTIALS_EXCEPTION
 
     issuer = unverified.get("iss")
@@ -164,7 +170,7 @@ async def get_clerk_session_sub(
     return payload.sub
 
 
-def get_current_active_user(
+async def get_current_active_user(
     current_user: models.User = Depends(get_current_user),
 ) -> models.User:
     if not crud.user.is_active(current_user):
@@ -172,7 +178,7 @@ def get_current_active_user(
     return current_user
 
 
-def require_chat_access(
+async def require_chat_access(
     current_user: models.User = Depends(get_current_active_user),
 ) -> models.User:
     """Require global chat enablement; every active user can use chat."""
@@ -223,7 +229,7 @@ async def require_investments_access(
     return current_user
 
 
-def get_current_active_superuser(
+async def get_current_active_superuser(
     current_user: models.User = Depends(get_current_user),
 ) -> models.User:
     if not crud.user.is_superuser(current_user):

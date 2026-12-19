@@ -6,7 +6,8 @@ import asyncio
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 
 import httpx
 import yfinance as yf
@@ -155,6 +156,39 @@ class YahooFinanceService:
             raise ProviderUnavailable(
                 "Yahoo Finance price service is unavailable"
             ) from e
+
+    @classmethod
+    async def get_daily_closes(
+        cls, yahoo_ticker: str, *, start: date | None = None
+    ) -> list[tuple[date, Decimal]]:
+        """Split-adjusted daily closes from `start`, or the full history.
+
+        Raises ProviderUnavailable when Yahoo can't be reached; an unknown
+        ticker returns an empty list.
+        """
+        range_kwargs = {"start": start.isoformat()} if start else {"period": "max"}
+        try:
+            hist = await asyncio.wait_for(
+                asyncio.to_thread(
+                    yf.Ticker(yahoo_ticker).history,
+                    interval="1d",
+                    auto_adjust=False,
+                    **range_kwargs,
+                ),
+                timeout=30.0,
+            )
+        except Exception as e:
+            logger.error(f"Error fetching daily closes for {yahoo_ticker}: {e}")
+            raise ProviderUnavailable(
+                "Yahoo Finance price history is unavailable"
+            ) from e
+
+        closes = []
+        for moment, close in hist.get("Close", {}).items():
+            close = float(close)
+            if math.isfinite(close) and 0 < close <= 1e15:
+                closes.append((moment.date(), Decimal(str(close))))
+        return closes
 
     @classmethod
     async def get_prices_batch(

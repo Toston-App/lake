@@ -24,11 +24,12 @@ consume, and ``POST /conversations/{id}/confirm`` still posts
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.schemas.place import _validate_logo_url
 from app.schemas.recurring_transaction import (
     RecurringFromTransaction,
     RecurringTransactionCreate,
@@ -119,8 +120,27 @@ class PlaceInput(BaseModel):
 
     name: str | None = Field(default=None, description="Place / merchant name.")
     is_online: bool | None = Field(
-        default=None, description="Whether the place is an online merchant."
+        default=None,
+        description=(
+            "Whether the place is an online merchant. When omitted on create, "
+            "Toston automatically classifies online vs physical and resolves a brand domain/logo."
+        ),
     )
+    domain: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Optional brand website domain (e.g. netflix.com). Used to resolve a favicon when logo_url is omitted.",
+    )
+    logo_url: str | None = Field(
+        default=None,
+        max_length=512,
+        description="Optional https:// URL for the place's logo.",
+    )
+
+    @field_validator("logo_url")
+    @classmethod
+    def _check_logo_url(cls, value: str | None) -> str | None:
+        return _validate_logo_url(value)
 
 
 class ExpenseInput(BaseModel):
@@ -817,6 +837,123 @@ class RenderDataArgs(BaseModel):
     )
 
 
+def _validate_optional_iso_date(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("must be an ISO date YYYY-MM-DD") from None
+    return value
+
+
+class PlacesAnalyticsArgs(BaseModel):
+    """Arguments for ``get_places_analytics``."""
+
+    start_date: str | None = Field(
+        default=None, description="Inclusive start date (YYYY-MM-DD)."
+    )
+    end_date: str | None = Field(
+        default=None, description="Inclusive end date (YYYY-MM-DD)."
+    )
+    account_id: int | None = Field(
+        default=None, description="Optional account id filter."
+    )
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def _check_iso_date(cls, value: str | None) -> str | None:
+        return _validate_optional_iso_date(value)
+
+
+class PlaceDetailAnalyticsArgs(PlacesAnalyticsArgs):
+    """Arguments for ``get_place_detail_analytics``."""
+
+    place_id: int = Field(..., description="Place id from list_places.")
+
+
+class UnassignedExpensesAnalyticsArgs(PlacesAnalyticsArgs):
+    """Arguments for ``get_unassigned_expenses_analytics``."""
+
+    limit: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+        description="Maximum unassigned expenses to return (1-500).",
+    )
+
+
+class ClassifyPlaceArgs(BaseModel):
+    """Arguments for ``classify_place``."""
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description="Place or merchant name to classify as online or physical.",
+    )
+    use_ai: bool = Field(
+        default=True,
+        description="When true, use AI if built-in brand and heuristic rules cannot classify the name.",
+    )
+
+
+class ClassifyAllPlacesArgs(BaseModel):
+    """Arguments for ``classify_all_places``."""
+
+    apply_confident: bool = Field(
+        default=False,
+        description=(
+            "When true, save confident matches immediately; when false, return "
+            "suggestions without modifying places so the user can review them."
+        ),
+    )
+    use_ai: bool = Field(
+        default=True,
+        description="When true, send unrecognized place names to AI for classification.",
+    )
+    response_language: ResponseLanguage = response_language_field()
+
+
+class PlaceBulkUpdateItemArgs(BaseModel):
+    """One place update inside ``bulk_update_places``."""
+
+    id: int = Field(
+        ..., description="Place id from list_places or classify_all_places."
+    )
+    is_online: bool | None = Field(
+        default=None,
+        description="Whether the place is online (true) or physical (false).",
+    )
+    domain: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Brand domain (e.g. amazon.com), or null to clear it.",
+    )
+    logo_url: str | None = Field(
+        default=None,
+        max_length=512,
+        description="Brand logo https:// URL, or null to clear it.",
+    )
+
+    @field_validator("logo_url")
+    @classmethod
+    def _check_logo_url(cls, value: str | None) -> str | None:
+        return _validate_logo_url(value)
+
+
+class BulkUpdatePlacesArgs(BaseModel):
+    """Arguments for ``bulk_update_places``."""
+
+    updates: list[PlaceBulkUpdateItemArgs] = Field(
+        ...,
+        min_length=1,
+        max_length=500,
+        description="Place updates to apply in one transaction.",
+    )
+    response_language: ResponseLanguage = response_language_field()
+
+
 TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "manage_account": ManageAccountArgs,
     "manage_category": ManageCategoryArgs,
@@ -841,6 +978,12 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "list_accounts": ListPageArgs,
     "list_categories": ListPageArgs,
     "list_places": ListPageArgs,
+    "get_places_analytics": PlacesAnalyticsArgs,
+    "get_place_detail_analytics": PlaceDetailAnalyticsArgs,
+    "get_unassigned_expenses_analytics": UnassignedExpensesAnalyticsArgs,
+    "classify_place": ClassifyPlaceArgs,
+    "classify_all_places": ClassifyAllPlacesArgs,
+    "bulk_update_places": BulkUpdatePlacesArgs,
     "update_profile": UpdateProfileArgs,
     "convert_transaction": ConvertTransactionArgs,
     "get_portfolio_summary": GetPortfolioSummaryArgs,

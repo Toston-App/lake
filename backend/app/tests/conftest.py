@@ -281,16 +281,23 @@ def enable_investments(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     for module in (
         "app.api.api_v1.endpoints.assets",
-        "app.api.api_v1.endpoints.holdings",
         "app.services.investment_ledger",
     ):
         monkeypatch.setattr(
             f"{module}.enforce_investment_rate_limit",
             AsyncMock(return_value=None),
         )
+    for module in (
+        "app.services.holding_ledger",
+        "app.services.investment_ledger",
+    ):
+        monkeypatch.setattr(
+            f"{module}.invalidate_user_cache",
+            AsyncMock(return_value=True),
+        )
+    # Runs after the response with its own session and calls Yahoo.
     monkeypatch.setattr(
-        "app.services.investment_ledger.invalidate_user_cache",
-        AsyncMock(return_value=True),
+        "app.services.price_history.sync_new_asset", AsyncMock(return_value=None)
     )
 
 

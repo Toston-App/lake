@@ -36,8 +36,16 @@ class Tier(str, Enum):
 FEATURE_INVESTMENTS = "investments"
 # Unlimited recurring-detection scans. Every paid tier; free users get one.
 FEATURE_RECURRING_DETECTION = "recurring_detection"
+# Unlimited bulk place-classification scans. Every paid tier; free users get 1 every 60 days.
+FEATURE_PLACE_CLASSIFICATION = "place_classification"
 
-ALL_FEATURES = frozenset({FEATURE_INVESTMENTS, FEATURE_RECURRING_DETECTION})
+ALL_FEATURES = frozenset(
+    {
+        FEATURE_INVESTMENTS,
+        FEATURE_RECURRING_DETECTION,
+        FEATURE_PLACE_CLASSIFICATION,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -87,7 +95,13 @@ TIERS: dict[Tier, TierConfig] = {
         tier=Tier.tier1,
         label="Basic",
         monthly_token_limit=10_000_000,
-        features=frozenset({FEATURE_INVESTMENTS, FEATURE_RECURRING_DETECTION}),
+        features=frozenset(
+            {
+                FEATURE_INVESTMENTS,
+                FEATURE_RECURRING_DETECTION,
+                FEATURE_PLACE_CLASSIFICATION,
+            }
+        ),
         polar_product_id=None,  # set via configure_product_ids from env
         price_hint="$4.99/mo",
         monthly_price_usd=4.99,

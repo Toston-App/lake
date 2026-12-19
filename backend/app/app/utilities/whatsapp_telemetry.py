@@ -33,6 +33,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
+from app.core.config import settings
 from app.utilities.axiom import log_event
 
 logger = logging.getLogger(__name__)
@@ -174,6 +175,8 @@ def summarize_content(message_type: str, content: dict[str, Any]) -> dict[str, A
 
 async def _emit(event: dict[str, Any]) -> None:
     try:
-        await asyncio.wait_for(log_event(event), timeout=0.25)
+        dataset = settings.AXIOM_WHATSAPP_DATASET
+        coro = log_event(event, dataset=dataset) if dataset else log_event(event)
+        await asyncio.wait_for(coro, timeout=0.25)
     except Exception:
         logger.exception("WhatsApp telemetry emission failed")

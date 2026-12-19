@@ -145,7 +145,9 @@ async def read_user_me(
     # upgrade prompts without a second round-trip.
     tier_value = "free"
     recurring_detection = None
+    place_classification = None
     try:
+        from app.services import place_classifier as place_classifier_service
         from app.services.entitlements import get_user_tier
         from app.services.recurring_detection import scans_remaining
 
@@ -153,6 +155,9 @@ async def read_user_me(
         tier_value = tier.value
         recurring_detection = schemas.RecurringDetectionAccess(
             scans_remaining=await scans_remaining(db, current_user)
+        )
+        place_classification = await place_classifier_service.get_scan_access(
+            db, current_user
         )
     except Exception:
         # Never let entitlement resolution break /users/me.
@@ -163,6 +168,7 @@ async def read_user_me(
         country=current_user.country,
         subscription_tier=tier_value,
         recurring_detection=recurring_detection,
+        place_classification=place_classification,
     )
 
 

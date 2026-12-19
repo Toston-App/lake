@@ -137,8 +137,19 @@ superusers keep access there.
   atomically with the resulting holding and transaction.
 - Forced price refresh requires an existing holding in the asset or superuser privileges;
   cached global prices remain readable by authenticated users.
-- Investment transactions are immutable. Record a correcting transaction instead of
-  deleting historical activity.
+- A holding's quantity and cost come only from its transactions. Creating, editing or
+  deleting a transaction rebuilds the holding by replaying all of its transactions in
+  `executed_at` order; a change that would sell more units than were held at a date is
+  refused with `400`. Editing a holding's quantity or cost rewrites its opening position
+  rather than the position itself.
+- Stored portfolio history follows the same ledger. A transaction recorded with a past
+  date, edited or deleted rewrites the holding's position in every daily snapshot from
+  the earliest affected date on, in the same database transaction. Each rewritten day
+  keeps that day's price (the stored value per unit, else the last recorded asset price
+  at most 7 days older, else the split-adjusted daily close at most 7 days older scaled
+  to that day's share basis); a day with no price leaves the holding out. Deleting a holding
+  removes it from every snapshot. History written before this behaviour is rebuilt once
+  with `python -m app.rebuild_portfolio_history --apply` (dry run without `--apply`).
 - Collection limits are capped at 100, external search terms at 100 characters, and
   external search/refresh operations are throttled.
 
@@ -861,7 +872,9 @@ const usdHoldings = await apiCall('/holdings?currency=USD');
 
 #### 2. Create Holding
 
-Create a new holding position.
+Create a new holding position. The starting quantity and cost are recorded as an
+"Opening position" `transfer_in` transaction, so the holding follows its transactions
+from the start.
 
 **Endpoint:** `POST /holdings`
 
@@ -921,9 +934,55 @@ const holding = await apiCall('/holdings/1');
 
 ---
 
+#### Holding Price History
+
+The holding's asset closing prices over a period, ending at its latest price, with the
+holding's average cost per unit to compare against. Closes are split-adjusted, and so is
+the average cost, since it is per unit held now. One point per day for the last year,
+one per week before that.
+
+**Endpoint:** `GET /holdings/{holding_id}/history`
+
+**Query Parameters:**
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `period` | string | `1Y` | One of `1W`, `1M`, `3M`, `6M`, `YTD`, `1Y`, `ALL` |
+
+**Response Schema:**
+
+```typescript
+interface HoldingPriceHistory {
+  holding_id: number;
+  period: "1W" | "1M" | "3M" | "6M" | "YTD" | "1Y" | "ALL";
+  currency: Currency; // the asset's currency; every price is in it
+  // "pending": history not synced yet (the snapshot worker stores it within the
+  // hour); "unsupported": no price history for this market (crypto, CETES, manual).
+  history: "available" | "pending" | "unsupported";
+  avg_cost: number | null; // null when the holding is empty
+  avg_cost_converted: boolean; // cost currency differs; converted at today's rate
+  change: number | null; // last price minus the first in the period
+  change_pct: number | null;
+  points: { date: string; price: number }[]; // empty unless history is "available"
+}
+```
+
+---
+
 #### 4. Update Holding
 
-Update a holding's quantity or cost basis.
+Editing `quantity`, `avg_cost_basis`, or `cost_currency` rewrites the holding's opening
+position (`is_opening: true`) so that its transactions replay to the new position.
+Its other transactions stay as recorded, and stored history is rewritten from the
+opening's date (or across all days when `cost_currency` changes). An omitted `quantity`
+or `avg_cost_basis` keeps its current value; when only `cost_currency` changes, only
+the opening position (if any) is re-denominated at the current USD/MXN rate while dated
+transactions replay in the new `cost_currency` using their stored historical FX rates.
+When the other transactions
+alone reach the new position, the opening is removed. When they already exceed the new
+quantity or leave unaccounted cost with no opening units, the edit is refused with
+`409 Conflict`; edit or delete a transaction instead. `quantity` must be positive
+(`422`); delete the holding to remove it.
 
 Valuation, gain/loss, total-invested, ownership, account, and asset fields are server-owned
 and are rejected if supplied.
@@ -935,28 +994,19 @@ and are rejected if supplied.
 ```typescript
 interface HoldingUpdate {
   quantity?: number;
-  avg_cost_basis?: number;
+  avg_cost_basis?: number; // in cost_currency
   cost_currency?: Currency;
 }
-```
-
-**Example:**
-
-```javascript
-const updatedHolding = await apiCall('/holdings/1', {
-  method: 'PUT',
-  body: JSON.stringify({
-    quantity: 75,
-    avg_cost_basis: 155.00,
-  }),
-});
 ```
 
 ---
 
 #### 5. Delete Holding
 
-Delete a holding and all its associated transactions.
+Delete a holding and all its transactions. Cash moved by transactions with
+`affects_cash_balance` goes back to the account and the user's balance, and the
+holding is removed from the stored portfolio history, so performance does not read
+the deletion as a withdrawal.
 
 **Endpoint:** `DELETE /holdings/{holding_id}`
 
@@ -1003,14 +1053,15 @@ interface InvestmentTransactionWithAsset {
   total_amount: number; // quantity * price_per_unit
   fees: number;
   affects_cash_balance: boolean;
+  is_opening: boolean; // true for server-created opening position entries
   exchange_rate_to_usd: number | null;
   exchange_rate_to_mxn: number | null;
   notes: string | null;
-  broker: string | null;
   executed_at: string; // ISO datetime
   // Asset details
   symbol: string | null;
   asset_name: string | null;
+  market: Market | null;
 }
 ```
 
@@ -1042,13 +1093,14 @@ const holdingTxns = await apiCall('/transactions?holding_id=1');
     "total_amount": 3625.00,
     "fees": 4.95,
     "affects_cash_balance": true,
+    "is_opening": false,
     "exchange_rate_to_usd": 1.0,
     "exchange_rate_to_mxn": 17.15,
     "notes": "First purchase",
-    "broker": "Fidelity",
     "executed_at": "2024-01-10T14:30:00Z",
     "symbol": "AAPL",
-    "asset_name": "Apple Inc."
+    "asset_name": "Apple Inc.",
+    "market": "NASDAQ"
   }
 ]
 ```
@@ -1077,7 +1129,6 @@ interface InvestmentTransactionCreate {
   exchange_rate_to_usd?: number;  // Auto-calculated if not provided
   exchange_rate_to_mxn?: number;  // Auto-calculated if not provided
   notes?: string;
-  broker?: string;
 }
 ```
 
@@ -1097,7 +1148,6 @@ const buyTxn = await apiCall('/transactions', {
     currency: 'USD',
     fees: 0,
     affects_cash_balance: true,
-    broker: 'Fidelity',
     notes: 'Adding to position',
   }),
 });
@@ -1157,7 +1207,6 @@ interface TransactionWithAssetCreate {
   executed_at: string;          // Required, ISO datetime
   fees?: number;                // Default: 0.0
   affects_cash_balance?: boolean; // Default: false; buy/sell only
-  broker?: string;
   notes?: string;
   exchange_rate_to_usd?: number;
   exchange_rate_to_mxn?: number;
@@ -1193,7 +1242,6 @@ const result = await apiCall('/transactions/with-asset', {
     price_per_unit: 140.50,
     executed_at: new Date().toISOString(),
     fees: 0,
-    broker: 'Fidelity',
     notes: 'Initial position',
   }),
 });
@@ -1209,7 +1257,6 @@ const mxResult = await apiCall('/transactions/with-asset', {
     quantity: 100,
     price_per_unit: 17.25,
     executed_at: new Date().toISOString(),
-    broker: 'GBM+',
   }),
 });
 
@@ -1224,7 +1271,6 @@ const cryptoResult = await apiCall('/transactions/with-asset', {
     quantity: 0.5,
     price_per_unit: 42000.00,
     executed_at: new Date().toISOString(),
-    broker: 'Coinbase',
   }),
 });
 ```
@@ -1245,8 +1291,8 @@ const cryptoResult = await apiCall('/transactions/with-asset', {
     "fees": 0,
     "exchange_rate_to_usd": 1.0,
     "exchange_rate_to_mxn": 17.15,
+    "is_opening": false,
     "notes": "Initial position",
-    "broker": "Fidelity",
     "executed_at": "2024-01-15T10:30:00Z"
   },
   "asset_created": true,
@@ -1272,11 +1318,53 @@ const transaction = await apiCall('/transactions/1');
 
 ---
 
-#### 5. Delete Transaction
+#### 5. Update Transaction
 
-Investment transactions cannot be deleted because doing so would silently corrupt the
-holding's quantity and cost basis. This endpoint returns `409 Conflict`; record a correcting
-transaction instead.
+Correct a recorded transaction. Omitted fields stay as they are. The type, holding,
+account, currency and exchange rates can't change: delete the transaction and record a new
+one instead.
+
+The holding is rebuilt from all its transactions. If the transaction moved cash, the old
+amount goes back and the new one is applied, at the exchange rate stored on the transaction.
+
+**Endpoint:** `PUT /transactions/{transaction_id}`
+
+**Request Schema:**
+
+```typescript
+interface InvestmentTransactionEdit {
+  quantity?: number;          // > 0; the ratio for a split
+  price_per_unit?: number;
+  fees?: number;
+  executed_at?: string;       // ISO 8601 with a timezone
+  notes?: string | null;
+  affects_cash_balance?: boolean; // buys and sells only
+}
+```
+
+**Errors:** `400` when a sale would then exceed the units held at its date, `404` when the
+transaction isn't yours, `409` when the holding's stored position doesn't match any
+history of its transactions, `422` for invalid values.
+
+**Example:**
+
+```javascript
+await apiCall('/transactions/1', {
+  method: 'PUT',
+  body: JSON.stringify({ quantity: 5, fees: 0 }),
+});
+```
+
+---
+
+#### 6. Delete Transaction
+
+Delete a transaction and rebuild its holding from the remaining ones. Cash it moved goes
+back. Refused with `400` when a later sale depends on the deleted units.
+
+Holdings created before positions were ledger-backed (or edited directly) may hold units no
+transaction explains. Before such a holding changes, those units are recorded as an
+"Opening position" `transfer_in` dated before its first transaction, so nothing is lost.
 
 **Endpoint:** `DELETE /transactions/{transaction_id}`
 
@@ -1663,6 +1751,114 @@ const top10 = await apiCall('/portfolio/top-holdings');
 
 ---
 
+#### 8. Portfolio Performance
+
+Get the portfolio's value over time and its return for a period. Each data point is one
+day; the last point is computed live, so it matches `/portfolio/summary`. History starts
+on the day the snapshot worker was deployed. Past days are rewritten when the ledger
+changes (see the security rules above), and splits take effect at their `executed_at`.
+
+**Endpoint:** `GET /portfolio/performance`
+
+**Query Parameters:**
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `period` | string | `1M` | One of `1W`, `1M`, `3M`, `6M`, `YTD`, `1Y`, `ALL` |
+| `currency` | Currency | `USD` | Currency of every value in the response (`USD` or `MXN`) |
+
+**Response Schema:**
+
+```typescript
+interface PerformanceDataPoint {
+  date: string; // ISO date (YYYY-MM-DD)
+  value: number;
+  invested: number;
+  gain_loss: number; // value - invested
+  gain_loss_pct: number;
+  estimated: boolean; // valued from price history, not a stored snapshot
+}
+
+interface PortfolioPerformance {
+  period: "1W" | "1M" | "3M" | "6M" | "YTD" | "1Y" | "ALL";
+  currency: Currency;
+  start_date: string;
+  end_date: string;
+  start_value: number;
+  end_value: number;
+  net_contributions: number;
+  absolute_return: number;
+  percentage_return: number;
+  money_weighted_return: number;
+  estimated_excluded_holdings: number; // active holdings omitted from estimated points (e.g. crypto/OTC)
+  data_points: PerformanceDataPoint[];
+}
+```
+
+`percentage_return` is a time-weighted return: it measures only how the holdings
+performed, so deposits and withdrawals do not move it. `net_contributions` is money added
+minus money withdrawn during the period, at market value, so
+`end_value - start_value = absolute_return + net_contributions`.
+
+`money_weighted_return` (Modified Dietz) is `absolute_return` as a percentage of the
+capital at work: `start_value` plus each net contribution weighted by the share of the
+period it was invested. It always has the sign of `absolute_return`, so pair it with the
+amount ("what my money earned"). The time-weighted `percentage_return` can have the
+opposite sign when money is added before a good stretch or after a bad one; use it to
+compare against a benchmark.
+
+**Estimated history.** Stored history starts on the first day the snapshot worker saw
+the portfolio. For the days before that, `data_points` starts with points where
+`estimated` is `true`: the positions the ledger implies on each day, valued at that
+day's closing price and USD/MXN rate. An opening position (`is_opening: true`) has no real purchase date, so a holding opened
+before the first stored valuation counts as held for as far back as prices go; dated
+buys, sells and splits apply on their dates (and newly IPO'd dated buys do not clip
+earlier history of ever-held holdings). The estimate starts on the first day every
+ever-held holding's asset has a price (or, for dated-only portfolios, the earliest day
+any holding was both held and priced), and is one point per day for the last year and
+one per week before that. Holdings with no price history (crypto, CETES, manual assets)
+are left out of estimated points, value and cost alike, and counted in
+`estimated_excluded_holdings`.
+
+Estimated points are for the chart only. `start_date`, `start_value` and every return
+field cover stored snapshots and today's live value, so a portfolio entered today shows
+an estimated line and returns of 0.
+
+Closing prices come from Yahoo Finance for BMV, NYSE and NASDAQ assets. The portfolio
+snapshot worker stores each held asset's full history on its first run after the asset
+is held, then refreshes the last week each run; until then a new asset has no estimate.
+
+**Example:**
+
+```javascript
+const performance = await apiCall('/portfolio/performance?period=3M&currency=MXN');
+```
+
+**Response:**
+
+```json
+{
+  "period": "1M",
+  "currency": "USD",
+  "start_date": "2024-01-01",
+  "end_date": "2024-01-03",
+  "start_value": 1000.00,
+  "end_value": 2200.00,
+  "net_contributions": 1100.00,
+  "absolute_return": 100.00,
+  "percentage_return": 10.00,
+  "money_weighted_return": 7.84,
+  "estimated_excluded_holdings": 0,
+  "data_points": [
+    { "date": "2024-01-01", "value": 1000.00, "invested": 1000.00, "gain_loss": 0.00, "gain_loss_pct": 0.00, "estimated": false },
+    { "date": "2024-01-02", "value": 1100.00, "invested": 1000.00, "gain_loss": 100.00, "gain_loss_pct": 10.00, "estimated": false },
+    { "date": "2024-01-03", "value": 2200.00, "invested": 2100.00, "gain_loss": 100.00, "gain_loss_pct": 4.76, "estimated": false }
+  ]
+}
+```
+
+---
+
 ## Complete User Workflow
 
 This section describes the typical user journey from initial setup to portfolio management.
@@ -1710,7 +1906,6 @@ const result = await apiCall('/transactions/with-asset', {
     price_per_unit: 150.00,
     executed_at: '2024-01-10T10:00:00Z',
     fees: 0,
-    broker: 'Fidelity',
     notes: 'Initial investment',
   }),
 });
@@ -1740,7 +1935,6 @@ await apiCall('/transactions/with-asset', {
     quantity: 500,
     price_per_unit: 17.50,
     executed_at: new Date().toISOString(),
-    broker: 'GBM+',
   }),
 });
 
@@ -1758,7 +1952,6 @@ await apiCall('/transactions/with-asset', {
     quantity: 2.5,
     price_per_unit: 2500.00,
     executed_at: new Date().toISOString(),
-    broker: 'Coinbase',
   }),
 });
 
@@ -1777,7 +1970,6 @@ await apiCall('/transactions/with-asset', {
     quantity: 20,
     price_per_unit: 420.00,
     executed_at: new Date().toISOString(),
-    broker: 'Vanguard',
   }),
 });
 ```
@@ -1856,7 +2048,6 @@ await apiCall('/transactions', {
     executed_at: new Date().toISOString(),
     currency: 'USD',
     fees: 0,
-    broker: 'Fidelity',
     notes: 'Adding to position on dip',
   }),
 });
@@ -2004,7 +2195,6 @@ const transaction = await apiCall('/transactions/with-asset', {
     quantity: 5,
     price_per_unit: 250.00,
     executed_at: new Date().toISOString(),
-    broker: 'Robinhood',
   }),
 });
 ```
@@ -2150,13 +2340,14 @@ async function apiCall(endpoint, options = {}) {
 | GET | `/holdings` | List user holdings |
 | POST | `/holdings` | Create holding |
 | GET | `/holdings/{id}` | Get holding by ID |
-| PUT | `/holdings/{id}` | Update holding |
+| PUT | `/holdings/{id}` | Update holding cost currency |
 | DELETE | `/holdings/{id}` | Delete holding |
 | **Transactions** | | |
 | GET | `/transactions` | List transactions |
 | POST | `/transactions` | Create transaction |
 | POST | `/transactions/with-asset` | Create transaction + asset + holding |
 | GET | `/transactions/{id}` | Get transaction by ID |
+| PUT | `/transactions/{id}` | Correct a transaction |
 | DELETE | `/transactions/{id}` | Delete transaction |
 | **Portfolio** | | |
 | GET | `/portfolio/summary` | Portfolio summary |
@@ -2166,6 +2357,7 @@ async function apiCall(endpoint, options = {}) {
 | GET | `/portfolio/allocation/by-type` | Allocation by asset type |
 | GET | `/portfolio/allocation/by-country` | Allocation by country |
 | GET | `/portfolio/top-holdings` | Top holdings by value |
+| GET | `/portfolio/performance` | Portfolio performance over time |
 
 ---
 

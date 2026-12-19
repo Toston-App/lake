@@ -120,6 +120,11 @@ class Settings(BaseSettings):
     # on any paid tier (see require_investments_access) and to superusers.
     INVESTMENTS_ENABLED: bool = False
 
+    # Portfolio snapshot worker
+    PORTFOLIO_SNAPSHOT_INTERVAL_SECONDS: int = 3600
+    PORTFOLIO_SNAPSHOT_PRICE_MAX_AGE_MINUTES: int = 60
+    PORTFOLIO_SNAPSHOT_TIMEZONE: str = "America/Mexico_City"
+
     SEED_DATABASE: bool = False
 
     # Recurring detection (POST /recurring/detect). Free users get one scan
@@ -130,6 +135,9 @@ class Settings(BaseSettings):
     RECURRING_DETECTION_AI_TIMEOUT_SECONDS: int = 20
     RECURRING_DETECTION_MIN_CONFIDENCE: float = 0.35
     RECURRING_DETECT_RATE_LIMIT_PER_HOUR: int = 10
+    PLACE_CLASSIFIER_MODEL: str | None = None
+    PLACE_CLASSIFY_RATE_LIMIT_PER_HOUR: int = 60
+    PLACE_CLASSIFY_ALL_RATE_LIMIT_PER_HOUR: int = 10
     RECURRING_ACCEPT_RATE_LIMIT_PER_HOUR: int = 60
 
     DOCS_USER: str = "user"
@@ -222,6 +230,10 @@ class Settings(BaseSettings):
 
     REDIS_URL: str
     REDIS_TOKEN: str
+    # Namespace for every Redis key, so environments sharing one Redis never
+    # read each other's data. Unset: no prefix in production (keeps existing
+    # keys), ENVIRONMENT elsewhere. Set it to override, "" to disable.
+    REDIS_KEY_PREFIX: str | None = None
 
     # Cloudflare R2 for user data exports. Separate from the backup AWS_* bucket.
     R2_ACCESS_KEY_ID: str | None = None
@@ -236,8 +248,10 @@ class Settings(BaseSettings):
 
     # Axiom Logging Settings
     AXIOM_DATASET: str = "cleverbill"
+    AXIOM_WHATSAPP_DATASET: str | None = None
+    AXIOM_WORKERS_DATASET: str | None = None
     AXIOM_API_TOKEN: str | None = None
-    AXIOM_ENABLED: bool = False
+    AXIOM_ENABLED: bool | None = None
     AXIOM_SAMPLE_RATE: float = 0.05  # Sample 5% of successful requests
     AXIOM_SLOW_REQUEST_THRESHOLD_MS: int = 2000  # Consider requests >2s as slow
 
@@ -333,6 +347,14 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return self.ENVIRONMENT.strip().lower() in ("production", "prod")
 
+    @property
+    def redis_key_namespace(self) -> str:
+        if self.REDIS_KEY_PREFIX is not None:
+            return self.REDIS_KEY_PREFIX.strip().strip(":")
+        if self.is_production:
+            return ""
+        return self.ENVIRONMENT.strip().lower()
+
     @model_validator(mode="after")
     def _validate_production_polar(self) -> "Settings":
         if self.is_production:
@@ -374,8 +396,13 @@ class Settings(BaseSettings):
         )
 
     @field_validator("AXIOM_ENABLED", mode="before")
-    def get_axiom_enabled(cls, v: bool, info: dict[str, Any]) -> bool:
-        return bool(info.data.get("AXIOM_API_TOKEN"))
+    def get_axiom_enabled(cls, v: Any, info: dict[str, Any]) -> bool:
+        has_token = bool(info.data.get("AXIOM_API_TOKEN"))
+        if v is None or v == "":
+            return has_token
+        if isinstance(v, str):
+            v = v.strip().lower() not in {"0", "false", "no", "off"}
+        return bool(v) and has_token
 
     class Config:
         case_sensitive = True

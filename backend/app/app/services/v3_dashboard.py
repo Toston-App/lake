@@ -6,8 +6,7 @@ from datetime import date as date_type
 from typing import Optional
 
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import and_, cast, func, select
-from sqlalchemy import Date as SADate
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import crud, models
@@ -46,8 +45,8 @@ def _period_conditions(
     """The user's incomes or expenses (``model``) dated within start..end."""
     conditions = [
         model.owner_id == user.id,
-        cast(model.date, SADate) >= start,
-        cast(model.date, SADate) <= end,
+        model.date >= start,
+        model.date <= end,
     ]
     if account_id is not None:
         conditions.append(model.account_id == account_id)
@@ -61,14 +60,13 @@ async def fetch_period_summary(
     date: str,
     account_id: Optional[int] = None,
 ) -> SummaryResponse:
-    await _require_account(db, user, account_id)
-
-    cache_date_key = f"{date}:acc:{account_id or 'all'}"
-    cached = await get_cached(
-        "summary", user.id, date_filter_type.value, cache_date_key
-    )
-    if cached:
-        return SummaryResponse(**cached)
+    # Single indexed SQL aggregation (~1ms) is >100x faster than a remote
+    # Upstash Redis HTTPS roundtrip (~170ms) and always fresh across workers.
+    account = None
+    if account_id is not None:
+        account = await crud.account.get_by_id(db, owner_id=user.id, id=account_id)
+        if not account:
+            raise NotFoundError("Account not found")
 
     date_range = parse_date_range(date_filter_type, date)
     income_conditions = _period_conditions(
@@ -78,22 +76,21 @@ async def fetch_period_summary(
         Expense, user, date_range.start_date, date_range.end_date, account_id
     )
 
-    period_income_result = await db.execute(
-        select(func.coalesce(func.sum(Income.amount), 0.0)).where(
-            and_(*income_conditions)
-        )
+    income_subq = (
+        select(func.coalesce(func.sum(Income.amount), 0.0))
+        .where(and_(*income_conditions))
+        .scalar_subquery()
     )
-    period_expenses_result = await db.execute(
-        select(func.coalesce(func.sum(Expense.amount), 0.0)).where(
-            and_(*expense_conditions)
-        )
+    expense_subq = (
+        select(func.coalesce(func.sum(Expense.amount), 0.0))
+        .where(and_(*expense_conditions))
+        .scalar_subquery()
     )
+    totals_row = (await db.execute(select(income_subq, expense_subq))).one()
+    period_income = round(float(totals_row[0]), 2)
+    period_expenses = round(float(totals_row[1]), 2)
 
-    period_income = round(float(period_income_result.scalar()), 2)
-    period_expenses = round(float(period_expenses_result.scalar()), 2)
-
-    if account_id is not None:
-        account = await crud.account.get_by_id(db, owner_id=user.id, id=account_id)
+    if account is not None:
         balance = Balance(
             total=round(account.current_balance, 2),
             income=round(account.total_incomes, 2),
@@ -106,22 +103,13 @@ async def fetch_period_summary(
             outcome=round(user.balance_outcome, 2),
         )
 
-    result = SummaryResponse(
+    return SummaryResponse(
         country=user.country,
         balance=balance,
         period_income=period_income,
         period_expenses=period_expenses,
         period_net=round(period_income - period_expenses, 2),
     )
-
-    await store_cached(
-        "summary",
-        user.id,
-        date_filter_type.value,
-        cache_date_key,
-        result.model_dump(),
-    )
-    return result
 
 
 async def fetch_period_charts(

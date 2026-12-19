@@ -4,7 +4,7 @@ from datetime import datetime
 from fastapi.encoders import jsonable_encoder
 from typing import Optional
 
-from sqlalchemy import Date, and_, asc, cast
+from sqlalchemy import Date, and_, asc
 from sqlalchemy import update as updateDb
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.expression import select
@@ -138,8 +138,8 @@ class CRUDExpense(CRUDBase[Expense, ExpenseCreate, ExpenseUpdate]):
 
         conditions = [
             self.model.owner_id == owner_id,
-            cast(self.model.date, Date) >= start_date,
-            cast(self.model.date, Date) <= end_date,
+            self.model.date >= start_date,
+            self.model.date <= end_date,
         ]
         if account_id is not None:
             conditions.append(self.model.account_id == account_id)

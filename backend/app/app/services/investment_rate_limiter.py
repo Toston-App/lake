@@ -2,7 +2,7 @@ from math import ceil
 
 from fastapi import HTTPException
 
-from app.utilities.redis import r
+from app.utilities.redis import namespaced_key, r
 
 
 async def enforce_investment_rate_limit(
@@ -11,7 +11,7 @@ async def enforce_investment_rate_limit(
     detail: str = "Too many external data requests",
 ) -> None:
     """Atomically throttle costly operations across workers and replicas."""
-    redis_key = f"rate-limit:investments:{key}"
+    redis_key = namespaced_key(f"rate-limit:investments:{key}")
     try:
         acquired = await r.set(redis_key, "1", nx=True, ex=max(1, ceil(seconds)))
     except Exception as exc:

@@ -28,7 +28,7 @@ from app.schemas.investment_transaction import (
     InvestmentTransactionCreate,
     TransactionWithAssetCreate,
 )
-from app.services import asset_search
+from app.services import asset_search, price_history
 from app.services import investment_ledger as ledger
 from app.services import investments as investment_service
 from app.services.errors import NotFoundError
@@ -154,6 +154,8 @@ async def _record(
         ),
         idempotency_key=idempotency_key,
     )
+    if result.holding_created:
+        price_history.schedule_new_asset_sync(result.asset_id)
     return ok(
         {
             "transaction": result.transaction,

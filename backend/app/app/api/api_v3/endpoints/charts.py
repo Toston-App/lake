@@ -58,7 +58,7 @@ async def get_charts(
 
     enrich_event(
         request,
-        performance={
+        operation={
             "processing_duration_ms": t_db.ms,
             "charts_generated": 3,
         },

@@ -87,18 +87,14 @@ async def test_buy_weighted_cost_and_server_owned_currency(
 async def test_buy_and_sell_optionally_update_cash_balance(
     client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
 ):
-    account, _, holding = await _position(
-        db_session, test_user, symbol="CASHFLOW"
-    )
+    account, _, holding = await _position(db_session, test_user, symbol="CASHFLOW")
     account.current_balance = 1000
     test_user.balance_total = 1000
     db_session.add(account)
     db_session.add(test_user)
     await db_session.commit()
 
-    buy_payload = _payload(
-        account, holding, "buy", quantity="2", price="50", fees="10"
-    )
+    buy_payload = _payload(account, holding, "buy", quantity="2", price="50", fees="10")
     buy_payload["affects_cash_balance"] = True
     buy = await client.post(
         PREFIX, headers={"Idempotency-Key": "cash-buy"}, json=buy_payload
@@ -426,7 +422,7 @@ async def test_with_asset_atomic_creation(
     assert test_user.balance_total == pytest.approx(50)
 
 
-async def test_get_list_filter_priority_and_immutable_delete(
+async def test_get_list_filter_priority_and_delete(
     client: AsyncClient, db_session: AsyncSession, test_user, enable_investments
 ):
     account, asset, holding = await _position(db_session, test_user, symbol="READTX")
@@ -439,7 +435,10 @@ async def test_get_list_filter_priority_and_immutable_delete(
     response = await client.get(f"{PREFIX}/{buy.id}")
     assert response.status_code == 200
     assert response.json()["symbol"] == asset.symbol
+    assert response.json()["market"] == asset.market.value
     listed = await client.get(f"{PREFIX}?holding_id={holding.id}&transaction_type=sell")
     assert [item["id"] for item in listed.json()] == [buy.id]
-    assert (await client.delete(f"{PREFIX}/{buy.id}")).status_code == 409
+    assert listed.json()[0]["market"] == asset.market.value
+    assert (await client.delete(f"{PREFIX}/{buy.id}")).status_code == 200
+    assert (await client.get(f"{PREFIX}/{buy.id}")).status_code == 404
     assert (await client.delete(f"{PREFIX}/999999")).status_code == 404
