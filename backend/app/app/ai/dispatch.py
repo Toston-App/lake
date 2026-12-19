@@ -23,6 +23,7 @@ from app import models, schemas
 from app.ai.confirmation import ToolExecutionError
 from app.ai.export_tools import EXPORT_HANDLERS
 from app.ai.investment_tools import INVESTMENT_HANDLERS
+from app.ai.place_tools import PLACE_HANDLERS, create_place_with_rate_limit
 from app.ai.recurring_tools import RECURRING_HANDLERS
 from app.ai.results import Handler, Outcome, ToolContext, err, ok, page_window, paged
 from app.ai.tools import TOOL_ARG_MODELS
@@ -73,7 +74,13 @@ def slim_category(c: models.Category) -> dict:
 
 
 def slim_place(p: models.Place) -> dict:
-    return {"id": p.id, "name": p.name, "is_online": p.is_online}
+    return {
+        "id": p.id,
+        "name": p.name,
+        "is_online": p.is_online,
+        "domain": p.domain,
+        "logo_url": p.logo_url,
+    }
 
 
 _MISSING = object()
@@ -259,7 +266,7 @@ _MANAGE_HANDLERS: dict[str, Handler] = {
         "subcategory",
     ),
     "manage_place": _manage(
-        catalog_service.create_place,
+        create_place_with_rate_limit,
         catalog_service.update_place,
         catalog_service.delete_place,
         schemas.PlaceCreate,
@@ -534,4 +541,5 @@ HANDLERS: dict[str, Handler] = {
     **RECURRING_HANDLERS,
     **INVESTMENT_HANDLERS,
     **EXPORT_HANDLERS,
+    **PLACE_HANDLERS,
 }

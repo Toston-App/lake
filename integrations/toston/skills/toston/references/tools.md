@@ -5,7 +5,12 @@
 | `get_user_profile` | Read the user's name, locale, display currency and default account. | no |
 | `list_accounts` | List accounts with their type and current balance. Paged. | no |
 | `list_categories` | List categories and subcategories. Paged. | no |
-| `list_places` | List places (merchants). Paged. | no |
+| `list_places` | List places (merchants) with channel, domain and logo URL. Paged. | no |
+| `get_places_analytics` | Aggregated spending, frequency, online vs physical channel split and timeline across places. | no |
+| `get_place_detail_analytics` | Detailed spending analytics, category/account breakdowns, day-of-week habits and recent transactions for one place. | no |
+| `get_unassigned_expenses_analytics` | Breakdown and list of expenses with no place assigned. | no |
+| `classify_place` | Classify a place name as online or physical and resolve its brand domain/logo. Saves nothing. | no |
+| `get_place_classification_access` | Check whether the user can run a bulk place-classification scan now. | no |
 | `search_transactions` | Search and filter transactions, paged. | no |
 | `get_period_summary` | Totals for a day, week, month, quarter, year or range. | no |
 | `get_period_charts` | Chart data (breakdowns and trends) for a period. | no |
@@ -22,7 +27,9 @@
 | `manage_account` | Create, update or delete an account. | update & delete only |
 | `manage_category` | Create, update or delete a category. | update & delete only |
 | `manage_subcategory` | Create, update or delete a subcategory. | update & delete only |
-| `manage_place` | Create, update or delete a place. | update & delete only |
+| `manage_place` | Create, update or delete a place (name, online/physical, domain, logo URL). | update & delete only |
+| `classify_all_places` | Scan all saved places for online vs physical channel and brand logos; optionally save confident matches. | yes |
+| `bulk_update_places` | Apply online/physical, domain and logo updates to up to 100 places at once. | yes |
 | `create_expense` | Record one expense. | no |
 | `update_expense` | Patch an existing expense. | yes |
 | `delete_expense` | Delete an expense. | yes |

@@ -25,6 +25,14 @@ from app.ai.export_tools import ENTITY_TYPE as EXPORT_ENTITY_TYPE
 from app.ai.export_tools import format_export_message
 from app.ai.investment_tools import ENTITY_TYPE as INVESTMENT_ENTITY_TYPE
 from app.ai.investment_tools import format_investment_message
+from app.ai.place_tools import (
+    BULK_UPDATE_ENTITY_TYPE as PLACE_BULK_UPDATE_ENTITY_TYPE,
+)
+from app.ai.place_tools import ENTITY_TYPE as PLACE_CLASSIFICATION_ENTITY_TYPE
+from app.ai.place_tools import (
+    format_place_bulk_update_message,
+    format_place_classification_message,
+)
 from app.ai.previews import (  # noqa: F401 - build_pending_preview is re-exported
     CONVERSION_ENTITY_TYPE,
     build_pending_preview,
@@ -77,6 +85,10 @@ RISKY_CONFIRMATION_TOOLS = frozenset(
         # Uses the free plan's only scan, and with use_ai sends descriptions
         # to the AI provider: the user decides.
         "detect_recurring",
+        # Uses a free-plan scan cooldown slot, can send names to AI, and with
+        # apply_confident=true persists changes immediately.
+        "classify_all_places",
+        "bulk_update_places",
         "record_investment_transaction",
     }
 )
@@ -240,6 +252,8 @@ _ENTITY_MESSAGES: dict[str, Callable[[dict, str], str]] = {
     CONVERSION_ENTITY_TYPE: _conversion_message,
     INVESTMENT_ENTITY_TYPE: format_investment_message,
     EXPORT_ENTITY_TYPE: format_export_message,
+    PLACE_CLASSIFICATION_ENTITY_TYPE: format_place_classification_message,
+    PLACE_BULK_UPDATE_ENTITY_TYPE: format_place_bulk_update_message,
 }
 
 
@@ -415,10 +429,10 @@ def apply_untrusted_confirm_edits(
             raise ConfirmEditRejected("The action cannot be changed when confirming.")
     if not edits:
         return dict(stored_args), False
-    if (
-        is_destructive_tool(tool_name, stored_args)
-        or tool_name == "bulk_create_transactions"
-    ):
+    if is_destructive_tool(tool_name, stored_args) or tool_name in {
+        "bulk_create_transactions",
+        "bulk_update_places",
+    }:
         raise ConfirmEditRejected(
             "This action can't be edited; cancel it and ask again."
         )

@@ -59,11 +59,14 @@ def build_system_prompt(
     )
     analytics_rule = (
         "- Use `get_period_summary` and `get_period_charts` for the user's "
-        "personal finance summaries and trends over a date period, and "
-        "`compare_periods` for period-over-period questions. Use "
-        "`list_recurring` for subscriptions and bills."
+        "personal finance summaries and trends over a date period, "
+        "`compare_periods` for period-over-period questions, "
+        "`get_places_analytics`, `get_place_detail_analytics`, and "
+        "`get_unassigned_expenses_analytics` for merchant/place spending and "
+        "online-vs-physical channel questions, and `list_recurring` for "
+        "subscriptions and bills."
     )
-    bulk_rule = "- Use bulk tools (`bulk_create_transactions`, `bulk_delete_transactions`) for multi-item operations."
+    bulk_rule = "- Use bulk tools (`bulk_create_transactions`, `bulk_delete_transactions`, `bulk_update_places`) for multi-item operations."
 
     today = local_date or date.today()
     return f"""You are Toston, a concise and friendly finance assistant.
@@ -90,7 +93,7 @@ Decisive defaults
 
 Writes and approvals
 - Expense, income, account, category, subcategory, and place creates save immediately. You may perform several explicitly requested creates, then summarize once.
-- Every update/delete, transfer, balance adjustment, bulk create, bulk delete, recurring-series change, recurring scan, profile update, and transaction conversion requires approval. Set `response_language` to `es` or `en` on those tool calls.
+- Every update/delete, transfer, balance adjustment, bulk create, bulk delete, bulk place update, place classification scan, recurring-series change, recurring scan, profile update, and transaction conversion requires approval. Set `response_language` to `es` or `en` on those tool calls.
 - An approval tool creates a draft; it does not complete the action. After calling one, stop with no extra text or tools, and never claim success before approval.
 
 Presentation
