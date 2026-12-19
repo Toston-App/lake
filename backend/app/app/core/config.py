@@ -230,6 +230,10 @@ class Settings(BaseSettings):
 
     REDIS_URL: str
     REDIS_TOKEN: str
+    # Namespace for every Redis key, so environments sharing one Redis never
+    # read each other's data. Unset: no prefix in production (keeps existing
+    # keys), ENVIRONMENT elsewhere. Set it to override, "" to disable.
+    REDIS_KEY_PREFIX: str | None = None
 
     # Cloudflare R2 for user data exports. Separate from the backup AWS_* bucket.
     R2_ACCESS_KEY_ID: str | None = None
@@ -342,6 +346,14 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT.strip().lower() in ("production", "prod")
+
+    @property
+    def redis_key_namespace(self) -> str:
+        if self.REDIS_KEY_PREFIX is not None:
+            return self.REDIS_KEY_PREFIX.strip().strip(":")
+        if self.is_production:
+            return ""
+        return self.ENVIRONMENT.strip().lower()
 
     @model_validator(mode="after")
     def _validate_production_polar(self) -> "Settings":

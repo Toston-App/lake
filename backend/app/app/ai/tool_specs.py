@@ -69,7 +69,7 @@ class ToolSpec:
         return (
             self.name in DESTRUCTIVE_TOOLS
             or self.name in MANAGE_DELETE_ACTIONS
-            or self.name.startswith("update_")
+            or self.name.startswith(("update_", "bulk_update_"))
         )
 
     @property
@@ -143,9 +143,37 @@ _SPECS: tuple[ToolSpec, ...] = (
     ),
     _read(
         "list_places",
-        "List the user's saved places (merchants or locations). Use it to find "
+        "List the user's saved places (merchants or locations) with their "
+        "online/physical channel, brand domain and logo URL. Use it to find "
         f"the place ids that other tools require. {_PAGED}",
         ui_chunk="data-places-list",
+    ),
+    _read(
+        "get_places_analytics",
+        "Get aggregated spending, frequency, online vs physical channel split, "
+        "and timeline analytics across the user's places for an optional date "
+        "range and account.",
+    ),
+    _read(
+        "get_place_detail_analytics",
+        "Get detailed spending analytics for a single place: timeline, category "
+        "and account breakdowns, day-of-week habits, and recent transactions. "
+        "The place_id comes from list_places.",
+    ),
+    _read(
+        "get_unassigned_expenses_analytics",
+        "Get a breakdown and list of expenses that have no place assigned, "
+        "including share of total spend, categories, accounts, and transactions.",
+    ),
+    _read(
+        "classify_place",
+        "Classify a place or merchant name as online or physical and resolve "
+        "its brand domain and logo URL. Nothing is saved.",
+    ),
+    _read(
+        "get_place_classification_access",
+        "Check whether the user can run a bulk place-classification scan now "
+        "(paid plans are unlimited; free plans get 1 scan every 2 months).",
     ),
     _read(
         "search_transactions",
@@ -237,8 +265,24 @@ _SPECS: tuple[ToolSpec, ...] = (
     ),
     _write(
         "manage_place",
-        "Create, update or delete a saved place. Updates and deletes need an "
-        "id from list_places.",
+        "Create, update or delete a saved place (name, online/physical channel, "
+        "brand domain, logo URL). Omitting is_online on create auto-classifies "
+        "and enriches brand domain/logo. Updates and deletes need an id from "
+        "list_places.",
+    ),
+    _write(
+        "classify_all_places",
+        "Scan all saved places to classify online vs physical and resolve "
+        "brand domains/logos. Set apply_confident=true to save confident "
+        "matches immediately, or false to preview suggestions before calling "
+        "bulk_update_places. Paid plans are unlimited; free plans get 1 scan "
+        "every 2 months.",
+    ),
+    _write(
+        "bulk_update_places",
+        "Apply reviewed online/physical classifications, brand domains, and "
+        "logo URLs to multiple places in one call. Place ids come from "
+        "list_places or classify_all_places.",
     ),
     # -- transactions --------------------------------------------------------------
     _write(

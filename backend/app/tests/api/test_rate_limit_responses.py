@@ -138,7 +138,7 @@ async def test_detect_rate_limited(
     _assert_rate_limited(await client.post("/api/v1/recurring/detect"), 3600)
     [call] = redis_eval.await_args_list
     [key] = call.kwargs["keys"]
-    assert key.startswith("rate-limit:recurring_detect:")
+    assert key.startswith(redis_util.namespaced_key("rate-limit:recurring_detect:"))
     assert call.kwargs["args"] == ["3600"]
     assert _skips(enriched) == []
     [event] = axiom.events
@@ -213,7 +213,7 @@ async def test_accept_rate_limited(client: AsyncClient, redis_eval: AsyncMock):
     )
     _assert_rate_limited(response, 3600)
     [key] = redis_eval.await_args.kwargs["keys"]
-    assert key.startswith("rate-limit:recurring_accept:")
+    assert key.startswith(redis_util.namespaced_key("rate-limit:recurring_accept:"))
 
 
 async def test_accept_limiter_down_fails_open(
@@ -237,7 +237,7 @@ async def test_chat_rate_limited_per_minute(
     [call] = redis_eval.await_args_list
     assert call.kwargs["args"] == ["60"]
     [key] = call.kwargs["keys"]
-    assert key.startswith("rate-limit:chat:")
+    assert key.startswith(redis_util.namespaced_key("rate-limit:chat:"))
 
 
 async def test_chat_rate_limited_per_day(

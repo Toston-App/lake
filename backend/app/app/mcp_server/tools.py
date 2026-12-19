@@ -203,6 +203,19 @@ def _bulk_size(args: dict[str, Any]) -> str | None:
     return None
 
 
+def _bulk_places_size(args: dict[str, Any]) -> str | None:
+    updates = args.get("updates")
+    total = len(updates) if isinstance(updates, list) else 0
+    if total > settings.MCP_BULK_MAX_ITEMS:
+        return (
+            f"At most {settings.MCP_BULK_MAX_ITEMS} items per bulk call; "
+            "split the request."
+        )
+    if total == 0:
+        return "Nothing to do: pass at least one place update."
+    return None
+
+
 _error = err
 
 
@@ -327,6 +340,7 @@ async def _cancel(
 _PRECHECKS: dict[str, Precheck] = {
     "bulk_create_transactions": _bulk_size,
     "bulk_delete_transactions": _bulk_size,
+    "bulk_update_places": _bulk_places_size,
 }
 
 
