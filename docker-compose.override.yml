@@ -1,4 +1,45 @@
+# Local Redis for development only. The backend uses the Upstash REST client,
+# so serverless-redis-http exposes the local Redis over Upstash's HTTP API.
+# The REDIS_* values below override the ones from .env.
+x-local-redis-depends: &local-redis-depends
+  redis-http:
+    condition: service_healthy
+
 services:
+  redis:
+    image: redis:7-alpine
+    restart: always
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 5
+      timeout: 3s
+
+  redis-http:
+    image: hiett/serverless-redis-http@sha256:5b0bb9239fce53abf87b2018a7a0deb9ec7bd900c5360738fe5fbeeb426f9150
+    restart: always
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "busybox", "nc", "-z", "127.0.0.1", "80"]
+      interval: 5s
+      retries: 5
+      timeout: 3s
+    environment:
+      - SRH_MODE=env
+      - SRH_TOKEN=local-dev-token
+      - SRH_CONNECTION_STRING=redis://redis:6379
+    ports:
+      - "127.0.0.1:8079:80"
+
+  prestart:
+    depends_on: *local-redis-depends
+    environment:
+      - REDIS_URL=http://redis-http:80
+      - REDIS_TOKEN=local-dev-token
+
   pgadmin:
     ports:
       - "5050:5050"
@@ -11,6 +52,7 @@ services:
       - NGINX_ENVSUBST_FILTER=BACKEND_UPSTREAM
 
   backend:
+    depends_on: *local-redis-depends
     ports:
       - "8888:8000"
     volumes:
@@ -18,6 +60,8 @@ services:
     environment:
       - JUPYTER=jupyter lab --ip=0.0.0.0 --allow-root --NotebookApp.custom_display_url=http://127.0.0.1:8888
       - SERVER_HOST=http://${DOMAIN?Variable not set}
+      - REDIS_URL=http://redis-http:80
+      - REDIS_TOKEN=local-dev-token
     command:
       - /opt/venv/bin/fastapi
       - run
@@ -25,10 +69,13 @@ services:
       - "app/main.py"
 
   export-worker:
+    depends_on: *local-redis-depends
     volumes:
       - ./backend/app:/app
     environment:
       - WATCHFILES_FORCE_POLLING=true
+      - REDIS_URL=http://redis-http:80
+      - REDIS_TOKEN=local-dev-token
     command:
       - /opt/venv/bin/watchfiles
       - --filter
@@ -47,10 +94,13 @@ services:
           action: rebuild
 
   recurring-worker:
+    depends_on: *local-redis-depends
     volumes:
       - ./backend/app:/app
     environment:
       - WATCHFILES_FORCE_POLLING=true
+      - REDIS_URL=http://redis-http:80
+      - REDIS_TOKEN=local-dev-token
     command:
       - /opt/venv/bin/watchfiles
       - --filter
@@ -69,10 +119,13 @@ services:
           action: rebuild
 
   portfolio-worker:
+    depends_on: *local-redis-depends
     volumes:
       - ./backend/app:/app
     environment:
       - WATCHFILES_FORCE_POLLING=true
+      - REDIS_URL=http://redis-http:80
+      - REDIS_TOKEN=local-dev-token
     command:
       - /opt/venv/bin/watchfiles
       - --filter
