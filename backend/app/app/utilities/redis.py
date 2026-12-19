@@ -13,6 +13,12 @@ from app.utilities.logger import setup_logger
 
 logging = setup_logger("redis", "redis.log")
 r = Redis(url=settings.REDIS_URL, token=settings.REDIS_TOKEN, allow_telemetry=False)
+_KEY_NAMESPACE = settings.redis_key_namespace
+
+
+def namespaced_key(key: str) -> str:
+    """Prefix a key with the environment namespace so environments sharing one Redis never read each other's data."""
+    return f"{_KEY_NAMESPACE}:{key}" if _KEY_NAMESPACE else key
 
 
 class _L1TTLCache:
@@ -108,11 +114,11 @@ async def store_transaction(
     try:
         # Store the data as hash
         await r.hmset(
-            transaction_id,
+            namespaced_key(transaction_id),
             {"data": json.dumps(transaction_data, cls=DateEncoder), "user_id": user_id},
         )
 
-        await r.expire(transaction_id, expire_time)
+        await r.expire(namespaced_key(transaction_id), expire_time)
 
         return True
     except Exception as e:
@@ -123,7 +129,7 @@ async def store_transaction(
 async def get_transaction(transaction_id: str):
     """Retrieve transaction data from Redis with proper decoding"""
     try:
-        cached_data = await r.hgetall(transaction_id)
+        cached_data = await r.hgetall(namespaced_key(transaction_id))
         if not cached_data:
             return None
 
@@ -140,7 +146,7 @@ async def get_transaction(transaction_id: str):
 async def delete_transaction(transaction_id: str):
     """Delete transaction data from Redis"""
     try:
-        await r.delete(transaction_id)
+        await r.delete(namespaced_key(transaction_id))
 
         return True
     except Exception as e:
@@ -153,12 +159,12 @@ async def delete_transaction(transaction_id: str):
 
 def _get_recap_key(user_id: int, year: int) -> str:
     """Generate Redis key for user recap"""
-    return f"recap:{user_id}:{year}"
+    return namespaced_key(f"recap:{user_id}:{year}")
 
 
 def _get_recap_status_key(user_id: int, year: int) -> str:
     """Generate Redis key for recap generation status"""
-    return f"recap_status:{user_id}:{year}"
+    return namespaced_key(f"recap_status:{user_id}:{year}")
 
 
 async def get_recap(user_id: int, year: int) -> dict | None:
@@ -198,7 +204,7 @@ async def store_cached(
     prefix: str, user_id: int, filter_type: str, date_param: str, data: dict
 ) -> bool:
     """Store computed dashboard data in L1 cache and Redis with 7-day TTL."""
-    key = f"{prefix}:{user_id}:{filter_type}:{date_param}"
+    key = namespaced_key(f"{prefix}:{user_id}:{filter_type}:{date_param}")
     serialized = json.dumps(data, cls=DateEncoder)
     if not os.getenv("PYTEST_CURRENT_TEST"):
         _l1_cache.set(key, serialized, _L1_DASHBOARD_TTL)
@@ -214,7 +220,7 @@ async def get_cached(
     prefix: str, user_id: int, filter_type: str, date_param: str
 ) -> dict | None:
     """Retrieve cached dashboard data from L1 cache, falling back to Redis."""
-    key = f"{prefix}:{user_id}:{filter_type}:{date_param}"
+    key = namespaced_key(f"{prefix}:{user_id}:{filter_type}:{date_param}")
     return await _l1_get_json(
         key, ttl=_L1_DASHBOARD_TTL, error_context=f"retrieving cache {key}"
     )
@@ -291,23 +297,23 @@ def validate_conversation_id(conversation_id: str) -> str:
 
 
 def _chat_conversation_key(user_id: int, conversation_id: str) -> str:
-    return f"{CHAT_CONVERSATION_PREFIX}:{user_id}:{conversation_id}"
+    return namespaced_key(f"{CHAT_CONVERSATION_PREFIX}:{user_id}:{conversation_id}")
 
 
 def _legacy_chat_conversation_key(conversation_id: str) -> str:
-    return f"{CHAT_CONVERSATION_PREFIX}:{conversation_id}"
+    return namespaced_key(f"{CHAT_CONVERSATION_PREFIX}:{conversation_id}")
 
 
 def _chat_user_index_key(user_id: int) -> str:
-    return f"{CHAT_USER_INDEX_PREFIX}:{user_id}"
+    return namespaced_key(f"{CHAT_USER_INDEX_PREFIX}:{user_id}")
 
 
 def _chat_pending_key(action_id: str) -> str:
-    return f"{CHAT_PENDING_PREFIX}:{action_id}"
+    return namespaced_key(f"{CHAT_PENDING_PREFIX}:{action_id}")
 
 
 def _chat_conversation_lock_key(user_id: int, conversation_id: str) -> str:
-    return f"{CHAT_CONVERSATION_LOCK_PREFIX}:{user_id}:{conversation_id}"
+    return namespaced_key(f"{CHAT_CONVERSATION_LOCK_PREFIX}:{user_id}:{conversation_id}")
 
 
 def _message_preview(msg: dict) -> str:
@@ -609,11 +615,11 @@ async def claim_pending_action(action_id: str, user_id: int) -> dict | None:
 async def invalidate_user_cache(user_id: int) -> bool:
     """Delete all cached dashboard data for a user (L1 + Redis SCAN + DEL)."""
     for prefix in CACHE_PREFIXES:
-        _l1_cache.delete_prefix(f"{prefix}:{user_id}:")
+        _l1_cache.delete_prefix(namespaced_key(f"{prefix}:{user_id}:"))
     _l1_cache.delete(_entitlement_key(user_id))
     try:
         for prefix in CACHE_PREFIXES:
-            pattern = f"{prefix}:{user_id}:*"
+            pattern = namespaced_key(f"{prefix}:{user_id}:*")
             cursor = 0
             while True:
                 cursor, keys = await r.scan(cursor, match=pattern, count=100)
@@ -653,7 +659,7 @@ async def hit_rate_limit(key: str, window_seconds: int) -> tuple[int, int]:
     window_start = now - now % window_seconds
     count = await r.eval(
         _FIXED_WINDOW_SCRIPT,
-        keys=[f"{RATE_LIMIT_PREFIX}:{key}:{window_seconds}:{window_start}"],
+        keys=[namespaced_key(f"{RATE_LIMIT_PREFIX}:{key}:{window_seconds}:{window_start}")],
         args=[str(window_seconds)],
     )
     return int(count), window_start + window_seconds - now
@@ -663,7 +669,7 @@ async def peek_rate_limit(key: str, window_seconds: int) -> int:
     """Hits counted so far in the current window, without counting one."""
     now = int(time.time())
     window_start = now - now % window_seconds
-    count = await r.get(f"{RATE_LIMIT_PREFIX}:{key}:{window_seconds}:{window_start}")
+    count = await r.get(namespaced_key(f"{RATE_LIMIT_PREFIX}:{key}:{window_seconds}:{window_start}"))
     return int(count or 0)
 
 
@@ -674,7 +680,7 @@ ENTITLEMENT_TTL = 3600  # 1 hour
 
 
 def _entitlement_key(user_id: int) -> str:
-    return f"{ENTITLEMENT_PREFIX}:{user_id}"
+    return namespaced_key(f"{ENTITLEMENT_PREFIX}:{user_id}")
 
 
 async def get_entitlement(user_id: int) -> dict | None:

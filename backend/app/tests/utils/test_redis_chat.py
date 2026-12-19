@@ -152,7 +152,7 @@ async def test_same_conversation_id_is_isolated_by_user(
 
     assert first and first["messages"] == [{"content": "one"}]
     assert second and second["messages"] == [{"content": "two"}]
-    assert set(atomic_redis.values) == {"chat:conv:1:same-id", "chat:conv:2:same-id"}
+    assert set(atomic_redis.values) == {redis.namespaced_key("chat:conv:1:same-id"), redis.namespaced_key("chat:conv:2:same-id")}
 
 
 @pytest.mark.asyncio
@@ -174,7 +174,7 @@ async def test_save_and_delete_update_blob_and_index_atomically(
 async def test_list_prunes_expired_index_entries(
     atomic_redis: AtomicRedisFake,
 ) -> None:
-    atomic_redis.hashes["chat:user:42"] = {
+    atomic_redis.hashes[redis.namespaced_key("chat:user:42")] = {
         "expired": json.dumps(
             {
                 "title": "Old",
@@ -185,7 +185,7 @@ async def test_list_prunes_expired_index_entries(
     }
 
     assert await redis.list_user_conversations(42) == []
-    assert await atomic_redis.hgetall("chat:user:42") == {}
+    assert await atomic_redis.hgetall(redis.namespaced_key("chat:user:42")) == {}
 
 
 @pytest.mark.asyncio
@@ -201,16 +201,16 @@ async def test_legacy_value_migrates_only_for_embedded_owner(
             "updated_at": "2026-08-05T00:00:00+00:00",
         }
     )
-    await atomic_redis.set("chat:conv:legacy-id", payload, ex=90)
+    await atomic_redis.set(redis.namespaced_key("chat:conv:legacy-id"), payload, ex=90)
 
     assert await redis.get_conversation("legacy-id", 8) is None
-    assert await atomic_redis.get("chat:conv:legacy-id") == payload
+    assert await atomic_redis.get(redis.namespaced_key("chat:conv:legacy-id")) == payload
 
     migrated = await redis.get_conversation("legacy-id", 7)
     assert migrated and migrated["user_id"] == 7
-    assert await atomic_redis.get("chat:conv:legacy-id") is None
-    assert await atomic_redis.get("chat:conv:7:legacy-id") == payload
-    assert (await atomic_redis.hgetall("chat:user:7"))["legacy-id"]
+    assert await atomic_redis.get(redis.namespaced_key("chat:conv:legacy-id")) is None
+    assert await atomic_redis.get(redis.namespaced_key("chat:conv:7:legacy-id")) == payload
+    assert (await atomic_redis.hgetall(redis.namespaced_key("chat:user:7")))["legacy-id"]
 
 
 @pytest.mark.asyncio
@@ -224,12 +224,12 @@ async def test_legacy_migration_does_not_overwrite_a_concurrent_owned_save(
     newer = json.dumps(
         {"id": "race", "user_id": 7, "title": "Newer", "messages": []}
     )
-    await atomic_redis.set("chat:conv:race", legacy, ex=90)
+    await atomic_redis.set(redis.namespaced_key("chat:conv:race"), legacy, ex=90)
     original_ttl = atomic_redis.ttl
 
     async def concurrent_save_before_migration(key: str) -> int:
-        atomic_redis.values["chat:conv:7:race"] = newer
-        atomic_redis.hashes["chat:user:7"] = {
+        atomic_redis.values[redis.namespaced_key("chat:conv:7:race")] = newer
+        atomic_redis.hashes[redis.namespaced_key("chat:user:7")] = {
             "race": json.dumps({"title": "Newer"})
         }
         return await original_ttl(key)
@@ -238,7 +238,7 @@ async def test_legacy_migration_does_not_overwrite_a_concurrent_owned_save(
 
     loaded = await redis.get_conversation("race", 7)
     assert loaded and loaded["title"] == "Newer"
-    meta = json.loads((await atomic_redis.hgetall("chat:user:7"))["race"])
+    meta = json.loads((await atomic_redis.hgetall(redis.namespaced_key("chat:user:7")))["race"])
     assert meta["title"] == "Newer"
 
 
@@ -303,7 +303,7 @@ async def test_write_failures_are_explicit(
             {},
             {},
         )
-    assert await atomic_redis.get("chat:pending:action-id") is None
+    assert await atomic_redis.get(redis.namespaced_key("chat:pending:action-id")) is None
 
 
 @pytest.mark.asyncio
