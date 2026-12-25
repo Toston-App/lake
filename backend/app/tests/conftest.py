@@ -87,11 +87,26 @@ from app.models import (  # noqa: E402, F401
 )
 from app.models.user import User  # noqa: E402
 from app.services.currency_converter import CurrencyConverter  # noqa: E402
+from app.utilities import redis as redis_cache  # noqa: E402
 
 try:
     from app.models.feedback import Feedback  # noqa: F401
 except ImportError:
     pass
+
+
+# ---------------------------------------------------------------------------
+# Redis: there is no server in tests, so fail at once
+# ---------------------------------------------------------------------------
+# REDIS_URL points at a host that does not exist. Left alone, the Upstash client
+# waits 3 seconds and retries on every command before the app's error handling
+# treats it as a cache miss. Raising here takes the same path without the wait.
+# Tests that need a working Redis replace `redis_cache.r` themselves.
+async def _redis_unavailable(*_args, **_kwargs):
+    raise ConnectionError("Redis is not available in tests")
+
+
+redis_cache.r._http.execute = _redis_unavailable
 
 # ---------------------------------------------------------------------------
 # Test database engine
