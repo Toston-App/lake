@@ -68,6 +68,7 @@ from app.api.deps import (  # noqa: E402
     get_current_user,
 )
 from app.core.config import settings  # noqa: E402
+from app.core.security import pwd_context  # noqa: E402
 from app.db.base_class import Base  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -166,6 +167,10 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         await session.close()
         await transaction.rollback()
 
+
+# bcrypt's default 12 rounds make every test user cost about a quarter of a
+# second to create. 4 is the minimum, and hashes still verify the normal way.
+pwd_context.update(bcrypt__rounds=4)
 
 # ---------------------------------------------------------------------------
 # Test user fixture
