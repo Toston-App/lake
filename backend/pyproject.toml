@@ -106,8 +106,8 @@ keep-runtime-typing = true
 asyncio_mode = "auto"
 pythonpath = ["app"]
 testpaths = ["app/tests"]
-# Run in parallel. Use `-n 0` to debug with --pdb or -s.
-addopts = "-n 4"
+# Parallel for whole-suite and directory runs; conftest.py picks the worker count.
+addopts = "-n auto"
 python_files = "test_*.py"
 python_functions = "test_*"
 asyncio_default_fixture_loop_scope = "function"
