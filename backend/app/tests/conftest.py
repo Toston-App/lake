@@ -9,6 +9,7 @@ This module provides:
 - Authentication fixtures (test user + JWT token)
 """
 
+import hashlib
 import os
 from collections.abc import AsyncGenerator
 from decimal import Decimal
@@ -17,7 +18,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
@@ -30,6 +31,24 @@ os.environ.setdefault("POSTGRES_SERVER", "localhost:5433")
 os.environ.setdefault("POSTGRES_USER", "test_user")
 os.environ.setdefault("POSTGRES_PASSWORD", "test_password")
 os.environ.setdefault("POSTGRES_DB", "test_toston")
+
+# Each test run drops and recreates its tables, so runs must not share a
+# database. By default every checkout gets its own, and every pytest-xdist worker
+# gets its own on top of that. An explicit TEST_DATABASE_URL keeps its name (plus
+# the worker suffix).
+_CHECKOUT = hashlib.sha1(__file__.encode()).hexdigest()[:8]
+_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "")
+_database_url = make_url(
+    os.environ.get(
+        "TEST_DATABASE_URL",
+        "postgresql+asyncpg://test_user:test_password@localhost:5433/"
+        f"test_toston_{_CHECKOUT}",
+    )
+)
+if _WORKER:
+    _database_url = _database_url.set(database=f"{_database_url.database}_{_WORKER}")
+# The app's own engine must point at the same database as the fixtures.
+os.environ["POSTGRES_DB"] = _database_url.database
 os.environ.setdefault("PROJECT_NAME", "Toston Test")
 os.environ.setdefault("SERVER_NAME", "localhost")
 os.environ.setdefault("SERVER_HOST", "http://localhost")
@@ -96,13 +115,10 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Test database engine
 # ---------------------------------------------------------------------------
-TEST_DATABASE_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://test_user:test_password@localhost:5433/test_toston",
-)
+TEST_DATABASE_URL = _database_url.render_as_string(hide_password=False)
 
 # The session teardown drops the public schema of this database.
-if "test" not in (make_url(TEST_DATABASE_URL).database or ""):
+if "test" not in (_database_url.database or ""):
     raise RuntimeError(
         "TEST_DATABASE_URL must name a test database (with 'test' in its name): "
         "the test run drops everything in it"
@@ -118,20 +134,36 @@ TestSessionLocal = sessionmaker(
 )
 
 
+def _create_database_if_missing() -> None:
+    server = create_engine(
+        _database_url.set(drivername="postgresql+psycopg2", database="postgres"),
+        isolation_level="AUTOCOMMIT",
+    )
+    try:
+        with server.connect() as conn:
+            exists = conn.scalar(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"),
+                {"name": _database_url.database},
+            )
+            if not exists:
+                conn.execute(text(f'CREATE DATABASE "{_database_url.database}"'))
+    finally:
+        server.dispose()
+
+
 # ---------------------------------------------------------------------------
 # Session-scoped: create / drop all tables once per test run
 # ---------------------------------------------------------------------------
 @pytest_asyncio.fixture(scope="session", autouse=True, loop_scope="session")
 async def setup_database():
     """Create all tables at the start of the test session, drop them at the end."""
+    _create_database_if_missing()
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield
     async with test_engine.begin() as conn:
         # Use CASCADE to handle circular foreign key dependencies
         # between account, import, and user tables.
-        from sqlalchemy import text
-
         await conn.execute(text("DROP SCHEMA public CASCADE"))
         await conn.execute(text("CREATE SCHEMA public"))
     await test_engine.dispose()
